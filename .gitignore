@@ -1,23 +1,30 @@
-# .gitignore file
+# Environments
+env/
+venv/
+.venv/
+
+# Python
 __pycache__/
 *.py[cod]
-*.pyd
-*.pyo
 *.egg-info/
-dist/
 build/
-*.egg
-*.so
-*.lib
-*.dll
-*.a
-*.obj
-*.o
-*.pyc
+dist/
+.ruff_cache/
+
+# Editors and local tooling
+.vscode/
+.idea/
+.claude/settings.local.json
+.DS_Store
 *.swp
 *~
-.DS_Store
-.idea/
-.vscode/
 *.log
-*.html
+
+# Model weights: download separately (see py2dataset_model_config.yaml)
+models/*.gguf
+
+# Generated output: the default --output_dir, cloned repos, and library corpora
+/dataset/
+/py2dataset/
+/algs/
+/githubrepos/

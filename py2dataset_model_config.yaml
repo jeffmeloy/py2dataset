@@ -1,5 +1,5 @@
 # context is the Python source code
-system_prompt: "Lang: English. Output Format: unformatted, outline. Task: Create detailed software documentation for publication using this entire code module Context:\n'{context}'\n"
+system_prompt: "Lang: English. Output Format: unformatted, outline. Task: Create detailed developer documentation for publication using entire code module Context:\n'{context}'\n"
 
 # query is the "text" value from py2dataset_question.json for the "id":"file_purpose" question, code_objects are the code objects obtained from the AST
 instruction_prompt: "Analyze Context considering these objects:\n'{code_objects}'\n to comply with this instruction:\n'{query}'\n" 
@@ -21,20 +21,25 @@ prompt_template: "SYSTEM: {system_prompt} USER: {instruction_prompt} ASSISTANT:"
 # prompt_template: "<s>[INST] <<SYS>> {system_prompt} <</SYS>> {instruction_prompt} [/INST]"
 
 inference_model:
-  model_import_path: "ctransformers.AutoModelForCausalLM"
-  model_inference_function: "from_pretrained"
+  # llama-cpp-python. Needs a CUDA build for GPU offload - a CPU-only wheel
+  # loads and runs, just far slower. Check with:
+  #   python -c "import llama_cpp.llama_cpp as c; print(c.llama_supports_gpu_offload())"
+  model_import_path: "llama_cpp.Llama"
+  model_inference_function: ""
+
+  # Passed to the constructor. Llama.__init__ takes **kwargs, so an unknown
+  # key here is silently ignored rather than rejected - check spellings.
   model_params:
-    # MODEL PATH - adjust for model location and type (remote or local) 
-    model_path: "jeffmeloy/WestLake-7B-v2.Q8_0.gguf"
-    local_files_only: false
-    #model_path: "models/WestLake-7B-v2.Q8_0.gguf"
-    #local_files_only: true
-    model_type: "mistral"
+    # MODEL PATH - relative paths resolve against THIS file's directory
+    model_path: "models/WestLake-7B-v2.Q8_0.gguf"
     ## MODEL CONFIGURATION PARAMETERS - adjust for compute resources
-    #lib: "avx2"
-    threads: 16
-    batch_size: 512
-    context_length: 40000
-    max_new_tokens: 20000
-    gpu_layers: 100
-    reset: true
+    n_ctx: 40000          # context window; the prompt gate uses 70% of this
+    n_threads: 16
+    n_batch: 512
+    n_gpu_layers: -1      # -1 offloads every layer; 0 is CPU-only
+    verbose: false
+
+  # Passed to each completion call, not the constructor.
+  generation_params:
+    max_tokens: 4096      # llama.cpp defaults this to 16 - must be explicit
+    temperature: 0.2

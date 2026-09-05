@@ -1,6 +1,5 @@
 @startuml
 'Used to create py2dataset.png from https://www.plantuml.com/plantuml/uml'
-
 :> python py2dataset.py <optional arguments>; 
 
 :def main():
@@ -15,57 +14,54 @@
     --single_process (bool, optional): Use a single process to process Python files. Default: False.
     --detailed (bool, optional): Include detailed analysis. Default: False.
     --html (bool, optional): Generate HTML output. Default: False.
-    --I (str, optional): Enable interactive mode. Default: False.
-    --skip_regen (str, optional): Skip regeneration of existing instruct.json files. Default: False.
+    --skip_regen (bool, optional): Skip regeneration of existing instruct.json files. Default: False.
+    --I (bool, optional): Interactive mode. Default: False.
     --help: Display main() docstring.;
 
-:py2dataset.py:
+:py2dataset():
 - Parse command line arguments
-- Read questions
+- Read questions from file or use defaults
+- Get model configuration (if use_llm)
 - Obtain Python File listing within <starting directory>;
 
 while (More Python Files?) is (yes)
-  :get_python_file_details.py:
-  - Extract code details from AST
-  - Generate code relationship graphs;
-
-  :get_python_dataset.py:
-  - Generate instruction-input-output triplets;
-
+  :process_single_python_file():
+  - get_python_file_details(): Extract code details from AST
+  - get_code_graph(): Generate code relationship graphs
+  - DatasetGenerator.generate(): Generate instruction-input-output triplets;
+  
   while (More questions?) is (yes)
-    :Use the AST obtained data to answer question;
-
-    if (use_llm and purpose question) then (yes)
-      :Use the llm to describe the code's purpose;
+    :process_question(): Use the AST obtained data to answer question;
+    if (use_llm and file_purpose question) then (yes)
+      :get_response_from_llm(): Use the llm to describe the code's purpose;
     else (no)
     endif
-
     if (use_llm and detailed) then (yes)
-      :Use llm to describe purpose and significance of each code object;
+      :get_detailed_response(): Use llm to describe purpose and significance of each code object;
     else (no)
     endif
-
-    :Construct instruct.json data
+    :Construct instruct_list data
     - instruction = current question
     - input = code element
     - output = answer to current question;
   endwhile
-
-  :save_output.py:
+  
+  :save_python_data():
   - Save datasets and code file details
     - <filename>.instruct.json
     - <filename>.details.yaml
-  - Save code graph
+    - <filename>.code_details.yaml
+  - create_code_graph(): Save code graph
     - <filename>.entire_code_graph.png;
 endwhile
 
-:save_output.py:
+:combine_json_files():
 - Combine all qa and instruct JSON files and create other datasets
   - instruct.json - instruction/input/output dataset
-  - document_code.json - document/code dataset, if --use_llm
-  - sharegpt.json - system/human/gpt dataset, if --use_llm
-  - code_datails.yaml - yaml formatted file, if --use_llm
-  - corresponding .html files for each of the .json files, if --use_html;
+  - document_code.json - document/code dataset, if use_llm
+  - sharegpt.json - system/human/gpt dataset, if use_llm
+  - code_details.yaml - yaml formatted file, if use_llm
+  - corresponding .html files for each of the .json files, if html;
 
 :End;
 @enduml
