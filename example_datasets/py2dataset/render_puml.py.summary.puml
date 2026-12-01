@@ -9,70 +9,24 @@ skinparam PartitionBorderColor #868E96
 skinparam NoteBackgroundColor #FFFDF0
 skinparam NoteBorderColor #CED4DA
 start
--- Imports and Globals --
-partition #F1F3F5 "Imports and Globals" {
-    :12 statements;
-}
--- Module Body --
-partition #FFE8CC "Module Body" {
-    :1 statement | 1 branch;
-    -[#1971C2]-> calls;
-    :<b>main</b>(); <<#DBE4FF>>
-}
--- Functions --
-partition #D0EBFF "function main()" {
-    :<b>def</b> main; <<#D0EBFF>>
-    :22 statements | 6 branches;
-    -[#1971C2]-> calls;
-    :<b>parse_args</b>(sys.argv); <<#DBE4FF>>
-    -[#1971C2]-> calls;
-    :<b>find_java</b>(params['java']); <<#DBE4FF>>
-    -[#1971C2]-> calls;
-    :<b>collect_puml</b>(start, params['summary_only'], params['full_only']); <<#DBE4FF>>
-    -[#1971C2]-> calls;
-    :<b>render</b>(files, java, jar, fmt, int(params['limit'])); <<#DBE4FF>>
-}
-partition #D0EBFF "function parse_args(argv: List[str])" {
-    :<b>def</b> parse_args; <<#D0EBFF>>
-    note right
-      <b>args</b>: argv
-      <b>returns</b>: {name: ' '.join(value).strip(''') if isinstance(value, list) else value for n...
-    end note
-    :3 statements | 1 branch | 1 loop | 1 return;
-}
-partition #D0EBFF "function find_java(explicit: str='')" {
-    :<b>def</b> find_java; <<#D0EBFF>>
-    note right
-      <b>args</b>: explicit
-      <b>returns</b>: explicit if Path(explicit).is_file() else None, on_path, str(bundled[0]) if b...
-    end note
-    :2 statements | 2 branches | 3 returns;
-}
-partition #D0EBFF "function collect_puml(start: Path, summary_only: bool, full_only: bool)" {
-    :<b>def</b> collect_puml; <<#D0EBFF>>
-    note right
-      <b>args</b>: start, summary_only, full_only
-      <b>returns</b>: files
-    end note
-    :5 statements | 2 branches | 1 loop | 1 return;
-}
-partition #D0EBFF "function render(files: List[Path], java: str, jar: str, fmt: str, limit: int)" {
-    :<b>def</b> render; <<#D0EBFF>>
-    note right
-      <b>args</b>: files, java, jar, fmt, limit
-      <b>returns</b>: stats
-    end note
-    :12 statements | 3 branches | 2 loops | 1 return;
-    -[#1971C2]-> calls;
-    :<b>_mtime</b>(output); <<#DBE4FF>>
-}
-partition #D0EBFF "function _mtime(path: Path)" {
-    :<b>def</b> _mtime; <<#D0EBFF>>
-    note right
-      <b>args</b>: path
-      <b>returns</b>: path.stat().st_mtime_ns if path.exists() else None
-    end note
-    :1 return;
+partition #FFE8CC "Entry point" {
+    if (~__name~__ == '~__main~__') then (yes)
+        partition #D0EBFF "main" {
+            :<b>main</b>(); <<#DBE4FF>>
+            :<b>parse_args</b>(sys.argv); <<#DBE4FF>>
+            :<b>find_java</b>(params['java']); <<#DBE4FF>>
+            :<b>collect_puml</b>(start, params['summary_only'], params['detailed_only']); <<#DBE4FF>>
+            partition #D0EBFF "render" {
+                :<b>render</b>(files, java, jar, fmt, int(params['limit'])); <<#DBE4FF>>
+                while (for index in range(0, len(files), BATCH_SIZE)) is (each)
+                    :<b>_mtime</b>(output); <<#DBE4FF>>
+                    while (for (path, output, old_mtime) in zip(batch, outputs, before)) is (each)
+                        :<b>_mtime</b>(output); <<#DBE4FF>>
+                    endwhile (done)
+                endwhile (done)
+            }
+        }
+    endif
 }
 stop
 @enduml

@@ -1,5 +1,5 @@
 @startuml
-title py2dataset.py
+title py2dataset.py (detailed)
 skinparam shadowing false
 skinparam defaultFontName Consolas
 skinparam defaultFontSize 11
@@ -9,7 +9,6 @@ skinparam PartitionBorderColor #868E96
 skinparam NoteBackgroundColor #FFFDF0
 skinparam NoteBorderColor #CED4DA
 start
--- Imports and Globals --
 partition #F1F3F5 "Imports and Globals" {
     :~__version~__ = '3.2.0';
     :import sys;
@@ -40,17 +39,14 @@ partition #F1F3F5 "Imports and Globals" {
     :CALL_GRAPH_TEMPLATE = Path(~__file~__).resolve().parent /\n'call_graph_template.html';
     :METHOD_KEY = 'class_method_';
     :PUML_MAX_LABEL = 80;
-    :PUML_SECTION = '-- {label} --';
     :PUML_COLOR = {'globals': '#F1F3F5', 'function': '#D0EBFF', 'class': '#FFF3BF',\n'method': '#D3F9D8', 'module': '#FFE8CC', 'with': '#E3FAFC', 'except':\n'#FFE3E3', 'else': '#EBFBEE', 'finally': '#F3F0FF', 'return': '#B2F2BB',\n'raise': '#FFC9C9'};
     :PUML_CALL = {'function': ('-[#1971C2]->', 'calls', '#DBE4FF'), 'method':\n('-[#6741D9,dashed]->', 'invokes', '#E5DBFF'), 'class': ('-[#C92A2A,dotted]->',\n'instantiates', '#FFDEEB')};
     :PUML_STYLE = ('skinparam shadowing false', 'skinparam defaultFontName Consolas',\n'skinparam defaultFontSize 11', 'skinparam ActivityBorderColor #495057',\n'skinparam ActivityDiamondBackgroundColor #FFF9DB', 'skinparam\nPartitionBorderColor #868E96', 'skinparam NoteBackgroundColor #FFFDF0',\n'skinparam NoteBorderColor #CED4DA');
     :_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef);
     :_TRY_NODES = tuple({ast.Try, getattr(ast, 'TryStar', ast.Try)});
-    :_SUMMARY_KINDS = (('statements', 'statement', 'statements'), ('branches',\n'branch', 'branches'), ('loops', 'loop', 'loops'), ('try_blocks', 'try block',\n'try blocks'), ('matches', 'match', 'matches'), ('returns', 'return',\n'returns'), ('raises', 'raise', 'raises'));
-    :_SUMMARY_TALLY = {'stmt': 'statements', 'import': 'statements', 'if':\n'branches', 'loop': 'loops', 'try': 'try_blocks', 'match': 'matches', 'return':\n'returns', 'raise': 'raises'};
-    :CLI_OPTIONS = (('start', '.', 'Starting directory, or a GitHub repository\nURL.'), ('output_dir', './dataset/', 'Directory to write output files.'),\n('questions_pathname', f'./{QUESTIONS_FILE}', 'Questions JSON file.'),\n('model_config_pathname', f'./{MODEL_CONFIG_FILE}', 'Model config YAML file.'),\n('use_llm', False, 'Use a language model to document each file's purpose.'),\n('quiet', False, 'Limit logging.'), ('single_process', False, 'Process every\nfile in one process: faster, but the model stays resident. Otherwise each file\ngets its own process with --use_llm.'), ('detailed', False, 'Also document each\ncode object; requires --use_llm.'), ('instruct', False, 'Write the\ninstruction/input/output rows: <name>.py.instruct.json per file and the combined\ninstruct.json.'), ('document_code', False, 'Write document_code.json\n(document/code pairs).'), ('sharegpt', True, 'Write sharegpt.json\n(system/human/gpt conversations). On by default; --sharegpt=false turns it\noff.'), ('html', False, 'Also write HTML versions of the JSON datasets.'),\n('skip_regen', False, 'Skip files whose source and settings are unchanged.'),\n('render', False, 'Also render every .puml to .svg via render_puml.py (needs\nJava and plantuml.jar; skipped with a warning if either is missing).'), ('I',\nFalse, 'Interactive mode: prompt for each value.'));
+    :FLOW_DEPTH = 4;
+    :CLI_OPTIONS = (('start', '.', 'Starting directory, or a GitHub repository\nURL.'), ('output_dir', './dataset/', 'Directory to write output files.'),\n('questions_pathname', f'./{QUESTIONS_FILE}', 'Questions JSON file.'),\n('model_config_pathname', f'./{MODEL_CONFIG_FILE}', 'Model config YAML file.'),\n('use_llm', False, 'Use a language model to document each file's purpose.'),\n('quiet', False, 'Limit logging.'), ('single_process', False, 'Process every\nfile in one process: faster, but the model stays resident. Otherwise each file\ngets its own process with --use_llm.'), ('detailed', False, 'Also document each\ncode object; requires --use_llm.'), ('instruct', False, 'Write the\ninstruction/input/output rows: <name>.py.instruct.json per file and the combined\ninstruct.json.'), ('document_code', False, 'Write document_code.json\n(document/code pairs).'), ('sharegpt', True, 'Write sharegpt.json\n(system/human/gpt conversations). On by default; --sharegpt=false turns it\noff.'), ('html', False, 'Also write HTML versions of the JSON datasets.'),\n('skip_regen', False, 'Skip files whose source and settings are unchanged.'),\n('render', False, 'Also render every .puml to .png via render_puml.py (needs\nJava and plantuml.jar; skipped with a warning if either is missing).'), ('I',\nFalse, 'Interactive mode: prompt for each value.'));
 }
--- Module Body --
 partition #FFE8CC "Module Body" {
     if (~__name~__ == '~__main~__') then (yes)
         :main();
@@ -58,7 +54,6 @@ partition #FFE8CC "Module Body" {
         :<b>main</b>(); <<#DBE4FF>>
     endif
 }
--- Functions --
 partition #D0EBFF "function main()" {
     :<b>def</b> main; <<#D0EBFF>>
     :params = parse_args(sys.argv if len(sys.argv) > 1 else [sys.argv[0], '--help']);
@@ -192,7 +187,7 @@ partition #D0EBFF "function get_python_file_details(file_path: str)" {
     :file_details = {'file_info': visitor.file_info, 'functions': visitor.functions,\n'classes': visitor.classes};
     :file_summary = file_details['file_info']['file_summary'];
     :file_ast = file_details['file_info']['file_ast'];
-    :entire_code_graph, control_flow_structure, plant_uml, plant_uml_summary =\nget_code_graph(file_summary, file_ast, CallResolver(visitor.functions,\nvisitor.classes), title=Path(file_path).name);
+    :entire_code_graph, control_flow_structure, plant_uml, plant_uml_summary, flow =\nget_code_graph(file_summary, file_ast, CallResolver(visitor.functions,\nvisitor.classes), title=Path(file_path).name);
     -[#1971C2]-> calls;
     :<b>get_code_graph</b>(file_summary, file_ast, CallResolver(visitor.functions, visitor.classes)); <<#DBE4FF>>
     -[#C92A2A,dotted]-> instantiates;
@@ -201,6 +196,7 @@ partition #D0EBFF "function get_python_file_details(file_path: str)" {
     :file_details['file_info']['control_flow_structure'] = control_flow_structure;
     :file_details['file_info']['plant_uml'] = plant_uml;
     :file_details['file_info']['plant_uml_summary'] = plant_uml_summary;
+    :file_details['file_info']['logic_flow'] = flow;
     :file_details['file_info']['file_summary'] =\njson.dumps(file_summary).replace(''', '');
     :del file_details['file_info']['file_ast'];
     :<b>return</b> file_details; <<#B2F2BB>>
@@ -358,7 +354,7 @@ partition #D0EBFF "function get_code_graph(file_summary: dict, file_ast: ast.AST
     :<b>def</b> get_code_graph; <<#D0EBFF>>
     note right
       <b>args</b>: file_summary, file_ast, resolver, title
-      <b>returns</b>: (entire_code_graph, structure, plant_uml, plant_uml_summary)
+      <b>returns</b>: (entire_code_graph, structure, plant_uml, plant_uml_summary, logic_flow)
     end note
     switch (try)
     case (try body)
@@ -376,23 +372,27 @@ partition #D0EBFF "function get_code_graph(file_summary: dict, file_ast: ast.AST
         :<b>reorganize_control_flow</b>(entire_code_graph, build_control_flow(file_ast.body)); <<#DBE4FF>>
         -[#1971C2]-> calls;
         :<b>build_control_flow</b>(file_ast.body); <<#DBE4FF>>
-        :plant_uml = PlantUMLRenderer(resolver, title).render_document(structure);
+        :logic_flow = build_logic_flow(structure, resolver);
+        -[#1971C2]-> calls;
+        :<b>build_logic_flow</b>(structure, resolver); <<#DBE4FF>>
+        :plant_uml = PlantUMLRenderer(resolver, f'{title}\n(detailed)').render_document(detailed_sections(structure));
         -[#C92A2A,dotted]-> instantiates;
-        :new <b>PlantUMLRenderer</b>(resolver, title); <<#FFDEEB>>
-        :plant_uml_summary = PlantUMLRenderer(resolver, f'{title}\n(summary)').render_document(summarize_control_flow(structure));
+        :new <b>PlantUMLRenderer</b>(resolver, f'{title} (detailed)'); <<#FFDEEB>>
+        -[#1971C2]-> calls;
+        :<b>detailed_sections</b>(structure); <<#DBE4FF>>
+        :plant_uml_summary = PlantUMLRenderer(resolver, f'{title}\n(summary)').render_document([(section['title'], section['flow'], 'module') for\nsection in logic_flow]);
         -[#C92A2A,dotted]-> instantiates;
         :new <b>PlantUMLRenderer</b>(resolver, f'{title} (summary)'); <<#FFDEEB>>
-        -[#1971C2]-> calls;
-        :<b>summarize_control_flow</b>(structure); <<#DBE4FF>>
     case (except Exception as e)
         :logging.warning(f'Failed building control flow for {title}: {e}');
         :structure = [{'kind': 'stmt', 'text': f'control flow unavailable: {e}'}];
-        :plant_uml = PlantUMLRenderer(resolver, title).render_document(structure);
+        :logic_flow = [];
+        :plant_uml = PlantUMLRenderer(resolver, title).render_document([('', structure,\nNone)]);
         -[#C92A2A,dotted]-> instantiates;
         :new <b>PlantUMLRenderer</b>(resolver, title); <<#FFDEEB>>
         :plant_uml_summary = plant_uml;
     endswitch
-    :<b>return</b> (entire_code_graph, structure, plant_uml, plant_uml_summary); <<#B2F2BB>>
+    :<b>return</b> (entire_code_graph, structure, plant_uml, plant_uml_summary, logic_flow); <<#B2F2BB>>
 }
 partition #D0EBFF "function code_graph(file_summary: Dict[str, Union[Dict, str]], resolver: Call..." {
     :<b>def</b> code_graph; <<#D0EBFF>>
@@ -724,136 +724,201 @@ partition #D0EBFF "function _build_node(node: ast.AST, scope: Scope)" {
     :<b>call_tuples</b>(node); <<#DBE4FF>>
     :<b>return</b> {'kind': 'stmt', 'text': _unparse(node), 'calls': call_tuples(node)}; <<#B2F2BB>>
 }
-partition #D0EBFF "function bucket_top_level(structure: List[dict])" {
-    :<b>def</b> bucket_top_level; <<#D0EBFF>>
+partition #D0EBFF "function build_logic_flow(structure: List[dict], resolver: CallResolver)" {
+    :<b>def</b> build_logic_flow; <<#D0EBFF>>
     note right
-      <b>args</b>: structure
-      <b>returns</b>: sections
+      <b>args</b>: structure, resolver
+      <b>returns</b>: [{'title': 'Entry point', 'flow': entry}], sections
     end note
-    :sections: Dict[str, List[dict]] = {'globals': [], 'functions': [], 'classes':\n[], 'module': []};
-    while (for node in structure or []) is (each)
-        :kind = node.get('kind');
-        if (kind in ('import', 'stmt')) then (yes)
-            :sections['globals'].append(node);
-        elseif (kind == 'def') then (yes)
-            :sections['functions'].append(node);
-        elseif (kind == 'class') then (yes)
-            :sections['classes'].append(node);
-        else (no)
-            :sections['module'].append(node);
+    :definitions: Dict[str, dict] = {};
+    partition #D0EBFF "function build_logic_flow.collect(nodes: List[dict])" {
+        :<b>def</b> build_logic_flow.collect; <<#D0EBFF>>
+        note right
+          <b>args</b>: nodes
+        end note
+        while (for node in nodes) is (each)
+            if (node.get('kind') == 'def') then (yes)
+                :definitions[node['qualname']] = node;
+            endif
+            :collect(ir_children(node));
+            -[#1971C2]-> calls;
+            :<b>build_logic_flow.collect</b>(ir_children(node)); <<#DBE4FF>>
+            -[#1971C2]-> calls;
+            :<b>ir_children</b>(node); <<#DBE4FF>>
+        endwhile (done)
+    }
+    :collect(structure);
+    -[#1971C2]-> calls;
+    :<b>build_logic_flow.collect</b>(structure); <<#DBE4FF>>
+    :expanded: Set[str] = set();
+    partition #D0EBFF "function build_logic_flow.header_calls(node: dict)" {
+        :<b>def</b> build_logic_flow.header_calls; <<#D0EBFF>>
+        note right
+          <b>args</b>: node
+          <b>returns</b>: calls
+        end note
+        :calls = list(node.get('calls') or []);
+        while (for branch in node.get('branches') or []) is (each)
+            :calls += branch.get('calls') or [];
+        endwhile (done)
+        :<b>return</b> calls; <<#B2F2BB>>
+    }
+    partition #D0EBFF "function build_logic_flow.call_nodes(calls: List, caller: str, depth: int)" {
+        :<b>def</b> build_logic_flow.call_nodes; <<#D0EBFF>>
+        note right
+          <b>args</b>: calls, caller, depth
+          <b>returns</b>: nodes
+        end note
+        :nodes: List[dict] = [];
+        while (for (target, args) in calls) is (each)
+            :kind, name = resolver.resolve(caller, target);
+            if (kind == 'external' or any((node['name'] == name for node in nodes))) then (yes)
+                :continue;
+            endif
+            :owner = f'{name}.~__init~__' if kind == 'class' else name;
+            :body: List[dict] = [];
+            if (owner in definitions and owner not in expanded and (depth < FLOW_DEPTH)) then (yes)
+                :expanded.add(owner);
+                :body = prune(definitions[owner]['body'], owner, depth + 1);
+                -[#1971C2]-> calls;
+                :<b>build_logic_flow.prune</b>(definitions[owner]['body'], owner, depth + 1); <<#DBE4FF>>
+            endif
+            :nodes.append({'kind': 'call', 'callee': kind, 'name': name, 'args': args,\n'body': body});
+        endwhile (done)
+        :<b>return</b> nodes; <<#B2F2BB>>
+    }
+    partition #D0EBFF "function build_logic_flow.prune(nodes: List[dict], caller: str, depth: int)" {
+        :<b>def</b> build_logic_flow.prune; <<#D0EBFF>>
+        note right
+          <b>args</b>: nodes, caller, depth
+          <b>returns</b>: flow
+        end note
+        :flow: List[dict] = [];
+        while (for node in nodes) is (each)
+            :kind = node.get('kind');
+            if (kind in ('def', 'class')) then (yes)
+                :continue;
+            endif
+            :flow += call_nodes(header_calls(node), caller, depth);
+            -[#1971C2]-> calls;
+            :<b>build_logic_flow.call_nodes</b>(header_calls(node), caller, depth); <<#DBE4FF>>
+            -[#1971C2]-> calls;
+            :<b>build_logic_flow.header_calls</b>(node); <<#DBE4FF>>
+            if (kind == 'if') then (yes)
+                :branches = [{**branch, 'calls': [], 'body': prune(branch['body'], caller,\ndepth)} for branch in node['branches']];
+                -[#1971C2]-> calls;
+                :<b>build_logic_flow.prune</b>(branch['body'], caller, depth); <<#DBE4FF>>
+                while (while branches and (not branches[-1]['body'])) is (true)
+                    :branches.pop();
+                endwhile (done)
+                if (branches) then (yes)
+                    :flow.append({'kind': 'if', 'branches': branches});
+                endif
+            elseif (kind == 'loop') then (yes)
+                :body = prune(node['body'], caller, depth);
+                -[#1971C2]-> calls;
+                :<b>build_logic_flow.prune</b>(node['body'], caller, depth); <<#DBE4FF>>
+                :orelse = prune(node['orelse'], caller, depth);
+                -[#1971C2]-> calls;
+                :<b>build_logic_flow.prune</b>(node['orelse'], caller, depth); <<#DBE4FF>>
+                if (body or orelse) then (yes)
+                    :flow.append({**node, 'calls': [], 'body': body, 'orelse': orelse});
+                endif
+            elseif (kind == 'try') then (yes)
+                :parts = {key: prune(node[key], caller, depth) for key in ('body', 'orelse',\n'finalbody')};
+                -[#1971C2]-> calls;
+                :<b>build_logic_flow.prune</b>(node[key], caller, depth); <<#DBE4FF>>
+                :handlers = [{**handler, 'body': prune(handler['body'], caller, depth)} for\nhandler in node['handlers']];
+                -[#1971C2]-> calls;
+                :<b>build_logic_flow.prune</b>(handler['body'], caller, depth); <<#DBE4FF>>
+                if (any((handler['body'] for handler in handlers))) then (yes)
+                    :flow.append({'kind': 'try', **parts, 'handlers': handlers});
+                else (no)
+                    :flow += parts['body'] + parts['orelse'] + parts['finalbody'];
+                endif
+            elseif (kind == 'match') then (yes)
+                :cases = [{**case, 'body': prune(case['body'], caller, depth)} for case in\nnode['cases']];
+                -[#1971C2]-> calls;
+                :<b>build_logic_flow.prune</b>(case['body'], caller, depth); <<#DBE4FF>>
+                if (any((case['body'] for case in cases))) then (yes)
+                    :flow.append({**node, 'cases': cases});
+                endif
+            else (no)
+                :flow += prune(ir_children(node), caller, depth);
+                -[#1971C2]-> calls;
+                :<b>build_logic_flow.prune</b>(ir_children(node), caller, depth); <<#DBE4FF>>
+                -[#1971C2]-> calls;
+                :<b>ir_children</b>(node); <<#DBE4FF>>
+            endif
+        endwhile (done)
+        :<b>return</b> flow; <<#B2F2BB>>
+    }
+    :entry = prune(structure, '', 0);
+    -[#1971C2]-> calls;
+    :<b>build_logic_flow.prune</b>(structure, '', 0); <<#DBE4FF>>
+    if (entry) then (yes)
+        :<b>return</b> [{'title': 'Entry point', 'flow': entry}]; <<#B2F2BB>>
+    endif
+    partition #D0EBFF "function build_logic_flow.all_calls(nodes: List[dict])" {
+        :<b>def</b> build_logic_flow.all_calls; <<#D0EBFF>>
+        note right
+          <b>args</b>: nodes
+          <b>returns</b>: calls
+        end note
+        :calls: List[Tuple[str, List[str]]] = [];
+        while (for node in nodes) is (each)
+            if (node.get('kind') not in ('def', 'class')) then (yes)
+                :calls += header_calls(node) + all_calls(ir_children(node));
+                -[#1971C2]-> calls;
+                :<b>build_logic_flow.header_calls</b>(node); <<#DBE4FF>>
+                -[#1971C2]-> calls;
+                :<b>build_logic_flow.all_calls</b>(ir_children(node)); <<#DBE4FF>>
+                -[#1971C2]-> calls;
+                :<b>ir_children</b>(node); <<#DBE4FF>>
+            endif
+        endwhile (done)
+        :<b>return</b> calls; <<#B2F2BB>>
+    }
+    :called = set();
+    while (for (qualname, definition) in definitions.items()) is (each)
+        -[#1971C2]-> calls;
+        :<b>build_logic_flow.all_calls</b>(definition['body']); <<#DBE4FF>>
+        while (for (target, _) in all_calls(definition['body'])) is (each)
+            :kind, name = resolver.resolve(qualname, target);
+            :called.add(f'{name}.~__init~__' if kind == 'class' else name);
+        endwhile (done)
+    endwhile (done)
+    :sections = [];
+    while (for (qualname, definition) in definitions.items()) is (each)
+        if (qualname in called or qualname in expanded) then (yes)
+            :continue;
+        endif
+        :expanded.add(qualname);
+        :flow = prune(definition['body'], qualname, 1);
+        -[#1971C2]-> calls;
+        :<b>build_logic_flow.prune</b>(definition['body'], qualname, 1); <<#DBE4FF>>
+        if (flow) then (yes)
+            :sections.append({'title': qualname, 'flow': flow});
         endif
     endwhile (done)
     :<b>return</b> sections; <<#B2F2BB>>
 }
-partition #D0EBFF "function summarize_control_flow(structure: List[dict])" {
-    :<b>def</b> summarize_control_flow; <<#D0EBFF>>
+partition #D0EBFF "function detailed_sections(structure: List[dict])" {
+    :<b>def</b> detailed_sections; <<#D0EBFF>>
     note right
       <b>args</b>: structure
-      <b>returns</b>: summary
+      <b>returns</b>: [('Imports and Globals', by_kind.get('globals', []), 'globals'), ('Module Bod...
     end note
-    :definitions, globals_nodes, module_nodes = ([], [], []);
+    :by_kind: Dict[str, List[dict]] = {};
     while (for node in structure or []) is (each)
         :kind = node.get('kind');
-        if (kind in ('def', 'class')) then (yes)
-            :definitions.append(node);
-        elseif (kind in ('import', 'stmt')) then (yes)
-            :globals_nodes.append(node);
-        else (no)
-            :module_nodes.append(node);
+        :bucket = kind if kind in ('def', 'class') else 'module';
+        if (kind in ('import', 'stmt')) then (yes)
+            :bucket = 'globals';
         endif
+        :by_kind.setdefault(bucket, []).append(node);
     endwhile (done)
-    :summary: List[dict] = [];
-    while (for (nodes, kind, fallback) in ((globals_nodes, 'stmt', 'module globals'), (m...) is (each)
-        if (not nodes) then (yes)
-            :continue;
-        endif
-        :stats: Dict[str, int] = {};
-        :calls: List[Tuple[str, List[str]]] = [];
-        :nested: List[dict] = [];
-        :_collect_summary(nodes, stats, calls, nested);
-        -[#1971C2]-> calls;
-        :<b>_collect_summary</b>(nodes, stats, calls, nested); <<#DBE4FF>>
-        :summary.append({'kind': kind, 'text': _summary_label(stats) or fallback,\n'calls': calls});
-        -[#1971C2]-> calls;
-        :<b>_summary_label</b>(stats); <<#DBE4FF>>
-        :summary.extend((_summarize_definition(child) for child in nested));
-        -[#1971C2]-> calls;
-        :<b>_summarize_definition</b>(child); <<#DBE4FF>>
-    endwhile (done)
-    :summary.extend((_summarize_definition(node) for node in definitions));
-    -[#1971C2]-> calls;
-    :<b>_summarize_definition</b>(node); <<#DBE4FF>>
-    :<b>return</b> summary; <<#B2F2BB>>
-}
-partition #D0EBFF "function _collect_summary(body: List[dict], stats: Dict[str, int], calls: Lis..." {
-    :<b>def</b> _collect_summary; <<#D0EBFF>>
-    note right
-      <b>args</b>: body, stats, calls, nested
-    end note
-    while (for node in body or []) is (each)
-        :kind = node.get('kind');
-        if (kind in ('def', 'class')) then (yes)
-            :nested.append(node);
-            :continue;
-        endif
-        :tally = _SUMMARY_TALLY.get(kind);
-        if (tally) then (yes)
-            :stats[tally] = stats.get(tally, 0) + 1;
-        endif
-        :calls.extend(node.get('calls') or []);
-        while (for branch in node.get('branches') or []) is (each)
-            :calls.extend(branch.get('calls') or []);
-        endwhile (done)
-        :_collect_summary(ir_children(node), stats, calls, nested);
-        -[#1971C2]-> calls;
-        :<b>_collect_summary</b>(ir_children(node), stats, calls, nested); <<#DBE4FF>>
-        -[#1971C2]-> calls;
-        :<b>ir_children</b>(node); <<#DBE4FF>>
-    endwhile (done)
-}
-partition #D0EBFF "function _summary_label(stats: Dict[str, int])" {
-    :<b>def</b> _summary_label; <<#D0EBFF>>
-    note right
-      <b>args</b>: stats
-      <b>returns</b>: ' | '.join(parts)
-    end note
-    :parts = [];
-    while (for (key, singular, plural) in _SUMMARY_KINDS) is (each)
-        :count = stats.get(key, 0);
-        if (count) then (yes)
-            :parts.append(f'{count} {(singular if count == 1 else plural)}');
-        endif
-    endwhile (done)
-    :<b>return</b> ' | '.join(parts); <<#B2F2BB>>
-}
-partition #D0EBFF "function _summarize_definition(node: dict)" {
-    :<b>def</b> _summarize_definition; <<#D0EBFF>>
-    note right
-      <b>args</b>: node
-      <b>returns</b>: node, summarized
-    end note
-    if (node.get('kind') not in ('def', 'class')) then (yes)
-        :<b>return</b> node; <<#B2F2BB>>
-    endif
-    :stats: Dict[str, int] = {};
-    :calls: List[Tuple[str, List[str]]] = [];
-    :nested: List[dict] = [];
-    :_collect_summary(node.get('body') or [], stats, calls, nested);
-    -[#1971C2]-> calls;
-    :<b>_collect_summary</b>(node.get('body') or [], stats, calls, nested); <<#DBE4FF>>
-    :body: List[dict] = [];
-    :label = _summary_label(stats);
-    -[#1971C2]-> calls;
-    :<b>_summary_label</b>(stats); <<#DBE4FF>>
-    if (label or calls) then (yes)
-        :body.append({'kind': 'stmt', 'text': label or 'calls', 'calls': calls});
-    endif
-    :body.extend((_summarize_definition(child) for child in nested));
-    -[#1971C2]-> calls;
-    :<b>_summarize_definition</b>(child); <<#DBE4FF>>
-    :summarized = dict(node);
-    :summarized['body'] = body;
-    :<b>return</b> summarized; <<#B2F2BB>>
+    :<b>return</b> [('Imports and Globals', by_kind.get('globals', []), 'globals'), ('Module Body',\nby_kind.get('module', []), 'module'), ('Functions', by_kind.get('def', []),\nNone), ('Classes', by_kind.get('class', []), None)]; <<#B2F2BB>>
 }
 partition #D0EBFF "function get_model(model_config_pathname: str)" {
     :<b>def</b> get_model; <<#D0EBFF>>
@@ -977,7 +1042,7 @@ partition #D0EBFF "function save_python_data(file_details: dict, instruct_list: 
     :output_text = file_details['file_info'].get('code_qa_response', '');
     :(output_subdir / f'{base_name}.code_details.yaml').write_text(output_text,\nencoding='utf-8');
     if (plant_uml) then (yes)
-        :(output_subdir / f'{base_name}.puml').write_text(plant_uml, encoding='utf-8');
+        :(output_subdir / f'{base_name}.detailed.puml').write_text(plant_uml,\nencoding='utf-8');
     endif
     if (plant_uml_summary) then (yes)
         :(output_subdir / f'{base_name}.summary.puml').write_text(plant_uml_summary,\nencoding='utf-8');
@@ -1030,7 +1095,9 @@ partition #D0EBFF "function write_call_graph_html(file_details: Dict, title: str
         :nodes.append({'id': name, 'kind': kind, 'depth': depth[name], 'inputs':\ninfo.get(f'{kind}_inputs') or [], 'returns':\nlist(dict.fromkeys(info.get(f'{kind}_returns') or [])), 'bases':\ninfo.get('class_inheritance') or [], 'doc': info.get(f'{kind}_docstring') or '',\n'code': info.get(f'{kind}_code') or ''});
     endwhile (done)
     :edges = [{'source': edge['source'], 'target': edge['target'], 'args':\nedge.get('target_inputs') or []} for edge in graph['edges']];
-    :data = json.dumps({'nodes': nodes, 'edges': edges}).replace('</', '<\\/');
+    :flow = file_details['file_info'].get('logic_flow', []);
+    :data = json.dumps({'nodes': nodes, 'edges': edges, 'flow': flow});
+    :data = data.replace('</', '<\\/');
     :page = CALL_GRAPH_TEMPLATE.read_text(encoding='utf-8');
     :page = page.replace('~__TITLE~__', escape(title)).replace('/*DATA*/null', data);
     :output_file.write_text(page, encoding='utf-8');
@@ -1505,7 +1572,7 @@ partition #D0EBFF "function convert_json_to_html(directory: str)" {
         endswitch
     endwhile (done)
 }
-partition #D0EBFF "function render_diagrams(output_dir: str, fmt: str='svg')" {
+partition #D0EBFF "function render_diagrams(output_dir: str, fmt: str='png')" {
     :<b>def</b> render_diagrams; <<#D0EBFF>>
     note right
       <b>args</b>: output_dir, fmt
@@ -1531,7 +1598,6 @@ partition #D0EBFF "function render_diagrams(output_dir: str, fmt: str='svg')" {
     :stats = render_puml.render(files, java, jar, fmt, 65536);
     :logging.info(f'Rendered {stats['ok']} diagrams ({stats['failed']} failed) to\n{fmt}');
 }
--- Classes --
 partition #FFF3BF "class _NoAliasDumper(yaml.SafeDumper)" {
     :<b>class</b> _NoAliasDumper; <<#FFF3BF>>
     note right
@@ -1896,6 +1962,36 @@ partition #FFF3BF "class PlantUMLRenderer" {
         :<b>PlantUMLRenderer._render_calls</b>(node.get('calls', [])); <<#E5DBFF>>
     }
     :_render_import = _render_stmt;
+    partition #D3F9D8 "method PlantUMLRenderer._render_call(self, node: dict)" {
+        :<b>def</b> PlantUMLRenderer._render_call; <<#D3F9D8>>
+        note right
+          <b>args</b>: self, node
+          <b>returns</b>: None
+        end note
+        :callee, name = (node['callee'], node['name']);
+        :prefix = 'new ' if callee == 'class' else '';
+        :label = f'{prefix}<b>{self._short(name)}</b>({self._short(',\n'.join(node['args']))})';
+        -[#6741D9,dashed]-> invokes;
+        :<b>PlantUMLRenderer._short</b>(name); <<#E5DBFF>>
+        if (not node.get('body')) then (yes)
+            :self._activity(label, PUML_CALL[callee][2]);
+            -[#6741D9,dashed]-> invokes;
+            :<b>PlantUMLRenderer._activity</b>(label, PUML_CALL[callee][2]); <<#E5DBFF>>
+            :<b>return</b>; <<#B2F2BB>>
+        endif
+        :self._open_partition(name, PUML_COLOR[callee]);
+        -[#6741D9,dashed]-> invokes;
+        :<b>PlantUMLRenderer._open_partition</b>(name, PUML_COLOR[callee]); <<#E5DBFF>>
+        :self._activity(label, PUML_CALL[callee][2]);
+        -[#6741D9,dashed]-> invokes;
+        :<b>PlantUMLRenderer._activity</b>(label, PUML_CALL[callee][2]); <<#E5DBFF>>
+        :self.render_nodes(node['body']);
+        -[#6741D9,dashed]-> invokes;
+        :<b>PlantUMLRenderer.render_nodes</b>(node['body']); <<#E5DBFF>>
+        :self._close_partition();
+        -[#6741D9,dashed]-> invokes;
+        :<b>PlantUMLRenderer._close_partition</b>(); <<#E5DBFF>>
+    }
     partition #D3F9D8 "method PlantUMLRenderer._render_return(self, node: dict)" {
         :<b>def</b> PlantUMLRenderer._render_return; <<#D3F9D8>>
         note right
@@ -2223,10 +2319,10 @@ partition #FFF3BF "class PlantUMLRenderer" {
             :<b>PlantUMLRenderer._activity</b>('pass'); <<#E5DBFF>>
         endif
     }
-    partition #D3F9D8 "method PlantUMLRenderer.render_document(self, structure: List[dict])" {
+    partition #D3F9D8 "method PlantUMLRenderer.render_document(self, sections: List[Tuple[str, List[..." {
         :<b>def</b> PlantUMLRenderer.render_document; <<#D3F9D8>>
         note right
-          <b>args</b>: self, structure
+          <b>args</b>: self, sections
           <b>returns</b>: '\n'.join(self.lines) + '\n'
         end note
         :self.lines, self.depth, self.scope_stack = ([], 0, []);
@@ -2248,27 +2344,28 @@ partition #FFF3BF "class PlantUMLRenderer" {
         :self.emit('start');
         -[#6741D9,dashed]-> invokes;
         :<b>PlantUMLRenderer.emit</b>('start'); <<#E5DBFF>>
-        :sections = bucket_top_level(structure);
-        -[#1971C2]-> calls;
-        :<b>bucket_top_level</b>(structure); <<#DBE4FF>>
-        if (not any(sections.values())) then (yes)
-            :self.emit(':empty module;');
+        if (not any((nodes for _, nodes, _ in sections))) then (yes)
+            :self.emit(':nothing to show;');
             -[#6741D9,dashed]-> invokes;
-            :<b>PlantUMLRenderer.emit</b>(':empty module;'); <<#E5DBFF>>
-        else (no)
-            :self._emit_section('Imports and Globals', sections['globals'], 'globals');
-            -[#6741D9,dashed]-> invokes;
-            :<b>PlantUMLRenderer._emit_section</b>('Imports and Globals', sections['globals'], 'globals'); <<#E5DBFF>>
-            :self._emit_section('Module Body', sections['module'], 'module');
-            -[#6741D9,dashed]-> invokes;
-            :<b>PlantUMLRenderer._emit_section</b>('Module Body', sections['module'], 'module'); <<#E5DBFF>>
-            :self._emit_section('Functions', sections['functions'], None);
-            -[#6741D9,dashed]-> invokes;
-            :<b>PlantUMLRenderer._emit_section</b>('Functions', sections['functions'], None); <<#E5DBFF>>
-            :self._emit_section('Classes', sections['classes'], None);
-            -[#6741D9,dashed]-> invokes;
-            :<b>PlantUMLRenderer._emit_section</b>('Classes', sections['classes'], None); <<#E5DBFF>>
+            :<b>PlantUMLRenderer.emit</b>(':nothing to show;'); <<#E5DBFF>>
         endif
+        while (for (title, nodes, wrapper) in sections) is (each)
+            if (nodes and wrapper) then (yes)
+                :self._open_partition(title, PUML_COLOR[wrapper]);
+                -[#6741D9,dashed]-> invokes;
+                :<b>PlantUMLRenderer._open_partition</b>(title, PUML_COLOR[wrapper]); <<#E5DBFF>>
+                :self.render_nodes(nodes);
+                -[#6741D9,dashed]-> invokes;
+                :<b>PlantUMLRenderer.render_nodes</b>(nodes); <<#E5DBFF>>
+                :self._close_partition();
+                -[#6741D9,dashed]-> invokes;
+                :<b>PlantUMLRenderer._close_partition</b>(); <<#E5DBFF>>
+            else (no)
+                :self.render_nodes(nodes);
+                -[#6741D9,dashed]-> invokes;
+                :<b>PlantUMLRenderer.render_nodes</b>(nodes); <<#E5DBFF>>
+            endif
+        endwhile (done)
         :self.emit('stop');
         -[#6741D9,dashed]-> invokes;
         :<b>PlantUMLRenderer.emit</b>('stop'); <<#E5DBFF>>
@@ -2276,34 +2373,6 @@ partition #FFF3BF "class PlantUMLRenderer" {
         -[#6741D9,dashed]-> invokes;
         :<b>PlantUMLRenderer.emit</b>('@enduml'); <<#E5DBFF>>
         :<b>return</b> '\n'.join(self.lines) + '\n'; <<#B2F2BB>>
-    }
-    partition #D3F9D8 "method PlantUMLRenderer._emit_section(self, header: str, nodes: List[dict], w..." {
-        :<b>def</b> PlantUMLRenderer._emit_section; <<#D3F9D8>>
-        note right
-          <b>args</b>: self, header, nodes, wrapper
-          <b>returns</b>: None
-        end note
-        if (not nodes) then (yes)
-            :<b>return</b>; <<#B2F2BB>>
-        endif
-        :self.emit(PUML_SECTION.format(label=header));
-        -[#6741D9,dashed]-> invokes;
-        :<b>PlantUMLRenderer.emit</b>(PUML_SECTION.format(label=header)); <<#E5DBFF>>
-        if (wrapper) then (yes)
-            :self._open_partition(header, PUML_COLOR[wrapper]);
-            -[#6741D9,dashed]-> invokes;
-            :<b>PlantUMLRenderer._open_partition</b>(header, PUML_COLOR[wrapper]); <<#E5DBFF>>
-            :self.render_nodes(nodes);
-            -[#6741D9,dashed]-> invokes;
-            :<b>PlantUMLRenderer.render_nodes</b>(nodes); <<#E5DBFF>>
-            :self._close_partition();
-            -[#6741D9,dashed]-> invokes;
-            :<b>PlantUMLRenderer._close_partition</b>(); <<#E5DBFF>>
-        else (no)
-            :self.render_nodes(nodes);
-            -[#6741D9,dashed]-> invokes;
-            :<b>PlantUMLRenderer.render_nodes</b>(nodes); <<#E5DBFF>>
-        endif
     }
 }
 partition #FFF3BF "class CallResolver" {

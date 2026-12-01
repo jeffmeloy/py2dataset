@@ -1,5 +1,5 @@
 @startuml
-title consolidate_outputs.py
+title consolidate_outputs.py (detailed)
 skinparam shadowing false
 skinparam defaultFontName Consolas
 skinparam defaultFontSize 11
@@ -9,7 +9,6 @@ skinparam PartitionBorderColor #868E96
 skinparam NoteBackgroundColor #FFFDF0
 skinparam NoteBorderColor #CED4DA
 start
--- Imports and Globals --
 partition #F1F3F5 "Imports and Globals" {
     :import argparse;
     :import ast;
@@ -33,7 +32,6 @@ partition #F1F3F5 "Imports and Globals" {
     :_ANALYZER: Any = None;
     :CLI_OPTIONS = (('root', './algs/', 'Output tree to consolidate; each top-level\ndirectory is one library.'), ('output_dir', './consolidated/', 'Where\n<library>.jsonl.gz and manifest.json go.'), ('questions_pathname',\n'./py2dataset_questions.json', 'Questions file, used to recognise the\ndocumentation row.'), ('libs', '', 'Comma-separated libraries to process.\nDefault: all.'), ('workers', '', 'Libraries processed in parallel. Default: CPU\ncount.'), ('quiet', False, 'Limit logging.'));
 }
--- Module Body --
 partition #FFE8CC "Module Body" {
     if (~__name~__ == '~__main~__') then (yes)
         :main();
@@ -41,7 +39,6 @@ partition #FFE8CC "Module Body" {
         :<b>main</b>(); <<#DBE4FF>>
     endif
 }
--- Functions --
 partition #D0EBFF "function main()" {
     :<b>def</b> main; <<#D0EBFF>>
     :params = parse_args(sys.argv);
