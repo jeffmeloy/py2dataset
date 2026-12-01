@@ -179,6 +179,25 @@ This needs a Java runtime and [plantuml.jar](https://github.com/plantuml/plantum
 
 SVG is the better format for large modules: a full module diagram can exceed 80,000 pixels tall, past PNG's practical limits, and SVG keeps the text selectable.
 
+## Consolidating outputs
+
+Per-file outputs are convenient to browse and expensive to ship: a run over 106 libraries produced 221k files and 47 GB, most of it PNG and HTML views. `consolidate_outputs.py` folds an output tree into one gzip-compressed JSONL per library, one record per analysed source file. It keeps the code, the documentation, the per-function and per-class facts and the call graph, and leaves the views behind.
+
+```bash
+python consolidate_outputs.py --root ./algs/ --output_dir ./consolidated/
+```
+
+| Argument | Description | Default |
+|---|---|---|
+| `--root <path>` | Output tree; each top-level directory is one library | `./algs/` |
+| `--output_dir <path>` | Where `<library>.jsonl.gz` and `manifest.json` are written | `./consolidated/` |
+| `--questions_pathname <path>` | Questions file, used to recognise the documentation row | `./py2dataset_questions.json` |
+| `--libs <a,b,c>` | Only these libraries | all |
+| `--workers <n>` | Libraries processed in parallel | CPU count |
+| `--quiet` | Limit logging output | False |
+
+Each record carries `library`, `path`, `sha1`, `source`, `code`, `doc`, `dependencies`, `constants`, `functions`, `classes` (each with its `methods`) and `call_graph`. Outputs that versions before 3.0 wrote in the Windows locale encoding are decoded as such, and files that were cut off mid-write are rebuilt from the `.instruct.json` beside them with the structure re-derived by the analyser; `source` records which path produced each record. `manifest.json` summarises every library, including how many records were recovered.
+
 ## Requirements
 
 - Python >= 3.10
