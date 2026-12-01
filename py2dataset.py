@@ -2459,11 +2459,8 @@ def render_diagrams(output_dir: str, fmt: str = "svg") -> None:
     try:
         import render_puml
     except ImportError:
-        try:
-            from . import render_puml  # when py2dataset is imported as a package
-        except ImportError:
-            logging.warning("--render: render_puml.py not importable; skipping")
-            return
+        logging.warning("--render: render_puml.py not importable; skipping diagrams")
+        return
 
     java = render_puml.find_java()
     jar = str(render_puml.DEFAULT_JAR)
