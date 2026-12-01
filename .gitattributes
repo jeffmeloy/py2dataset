@@ -1,1 +1,2 @@
 *.py example_datasets=false
+*.puml text eol=lf

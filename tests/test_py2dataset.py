@@ -1,0 +1,324 @@
+"""Behaviour tests for py2dataset.py. Run with: python -m pytest tests"""
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+import py2dataset as p
+from conftest import FakeLLM, make_model_config
+
+KNOWN_BUG = pytest.mark.xfail(strict=True, reason="known bug, fixed in a later step")
+
+
+@pytest.fixture
+def details(project: Path) -> dict:
+    return p.get_python_file_details(str(project / "mod.py"))
+
+
+def generate(details: dict, questions_path: str, model_config=None, detailed=False):
+    """Run the dataset generator; returns (generator, rows)."""
+    generator = p.DatasetGenerator(
+        "proj/mod.py",
+        details,
+        "proj/mod.py",
+        p.get_questions(questions_path),
+        model_config,
+        detailed,
+    )
+    return generator, generator.generate()
+
+
+def answer(rows: list, prefix: str) -> str:
+    return next(r["output"] for r in rows if r["instruction"].startswith(prefix))
+
+
+# --- AST analysis -----------------------------------------------------------
+
+
+@KNOWN_BUG
+def test_inputs_cover_every_parameter_kind(details):
+    assert details["functions"]["merge"]["function_inputs"] == [
+        "a",
+        "b",
+        "c",
+        "rest",
+        "key",
+        "extra",
+    ]
+    method = details["classes"]["C"]["class_method_open"]
+    assert method["method_inputs"] == ["self", "path", "mode", "kw"]
+    assert method["method_defaults"] == ["'r'"]
+
+
+@KNOWN_BUG
+def test_class_attributes_include_plain_assignments(details):
+    attributes = details["classes"]["C"]["class_attributes"]
+    assert {"kind", "typed", "size"} <= set(attributes)
+
+
+@KNOWN_BUG
+def test_variables_cover_every_binding_form(details):
+    variables = details["classes"]["C"]["class_method_open"]["method_variables"]
+    assert {"a", "b", "total", "item", "handle", "f"} <= set(variables)
+
+
+@KNOWN_BUG
+def test_annotated_module_constant_is_recorded(details):
+    assert details["file_info"]["file_constants"] == ["X=1", "Y=2"]
+
+
+def test_functions_and_classes_are_keyed_by_qualified_name(details):
+    assert list(details["functions"]) == ["helper", "merge"]
+    assert list(details["classes"]) == ["C", "Outer", "Outer.Inner"]
+
+
+# --- call graph and diagram -------------------------------------------------
+
+
+def edges(details: dict) -> set:
+    graph = details["file_info"]["entire_code_graph"]
+    return {(e["source"], e["target"]) for e in graph["edges"]}
+
+
+def test_call_graph_resolves_functions_and_self_calls(details):
+    found = edges(details)
+    assert ("merge", "helper") in found
+    assert ("C.run", "C.open") in found
+
+
+@KNOWN_BUG
+def test_self_call_in_nested_class_resolves_to_its_own_method(details):
+    assert ("Outer.Inner.a", "Outer.Inner.b") in edges(details)
+
+
+@KNOWN_BUG
+def test_bare_call_is_not_drawn_as_a_method_call(details):
+    # `open(path)` inside C.open is the builtin, not C.open calling itself.
+    puml = details["file_info"]["plant_uml"]
+    assert "<b>C.open</b>(path)" not in puml
+    assert "<b>C.open</b>('x')" in puml  # self.open("x") in C.run still is
+
+
+def test_diagram_is_a_complete_document(details):
+    for key in ("plant_uml", "plant_uml_summary"):
+        text = details["file_info"][key]
+        assert text.startswith("@startuml\n") and text.endswith("@enduml\n")
+    assert "-- Module Body --" in details["file_info"]["plant_uml"]
+
+
+# --- dataset rows -----------------------------------------------------------
+
+
+@KNOWN_BUG
+def test_answers_keep_backslashes_as_written(details, questions_path):
+    _, rows = generate(details, questions_path)
+    assert answer(rows, "Returns from `C.open`") == r"'\n'.join([path, ''])"
+
+
+def test_answers_are_deduplicated_in_order(details, questions_path):
+    _, rows = generate(details, questions_path)
+    assert answer(rows, "Functions in Python file") == "helper, merge"
+    assert answer(rows, "Classes in Python file") == "C, Outer, Outer.Inner"
+
+
+@KNOWN_BUG
+def test_code_details_is_valid_yaml(details, questions_path):
+    generator, _ = generate(details, questions_path)
+    loaded = yaml.safe_load(generator.code_qa_response)
+    assert list(loaded) == ["proj/mod.py"]
+
+
+# --- LLM path ---------------------------------------------------------------
+
+
+def test_llm_answer_becomes_the_file_purpose_row(details, questions_path):
+    llm = FakeLLM("This module merges things.")
+    generator, rows = generate(details, questions_path, make_model_config(llm))
+    assert answer(rows, "I) Describe the Purpose") == "This module merges things."
+    assert len(llm.prompts) == 1
+    assert not getattr(generator, "llm_error", "")
+
+
+@KNOWN_BUG
+def test_over_budget_prompt_is_reported_and_output_stays_wrapped(
+    details, questions_path
+):
+    llm = FakeLLM()
+    generator, _ = generate(details, questions_path, make_model_config(llm, n_ctx=10))
+    assert llm.prompts == []
+    assert "n_ctx" in generator.llm_error
+    assert list(yaml.safe_load(generator.code_qa_response)) == ["proj/mod.py"]
+
+
+@KNOWN_BUG
+def test_generation_error_and_empty_answer_are_reported(details, questions_path):
+    for reply in (RuntimeError("boom"), "   "):
+        fresh = json.loads(json.dumps(details))
+        generator, _ = generate(fresh, questions_path, make_model_config(FakeLLM(reply)))
+        assert generator.llm_error
+
+
+@KNOWN_BUG
+def test_prompt_budget_leaves_room_for_max_tokens(details, questions_path):
+    config = make_model_config(FakeLLM(), n_ctx=8192, max_tokens=4096)
+    generator = p.DatasetGenerator("f", details, "f", [], config, False)
+    assert generator._prompt_budget() == 4096  # not 70% of 8192
+    config = make_model_config(FakeLLM(), n_ctx=40000, max_tokens=4096)
+    generator = p.DatasetGenerator("f", details, "f", [], config, False)
+    assert generator._prompt_budget() == 28000
+
+
+# --- end to end -------------------------------------------------------------
+
+
+def run(project: Path, out: Path, questions_path: str, **kwargs):
+    return p.py2dataset(
+        start=str(project),
+        output_dir=str(out),
+        questions_pathname=questions_path,
+        quiet=True,
+        **kwargs,
+    )
+
+
+def test_run_writes_per_file_and_combined_outputs(project, tmp_path, questions_path):
+    out = tmp_path / "out"
+    result = run(project, out, questions_path)
+    assert result["instruct_list"]
+    for name in (
+        "mod.py.instruct.json",
+        "mod.py.details.yaml",
+        "mod.py.code_details.yaml",
+        "mod.py.puml",
+        "mod.py.summary.puml",
+        "mod.py.entire_code_graph.png",
+    ):
+        assert (out / "proj" / name).is_file(), name
+    for name in ("instruct.json", "document_code.json", "sharegpt.json"):
+        assert (out / name).is_file(), name
+    assert not (out / "report.json").exists()
+    yaml.safe_load((out / "proj" / "mod.py.details.yaml").read_text(encoding="utf-8"))
+
+
+def test_skip_regen_skips_an_unchanged_file(project, tmp_path, questions_path):
+    out = tmp_path / "out"
+    run(project, out, questions_path)
+    target = out / "proj" / "mod.py.instruct.json"
+    target.write_text("[]", encoding="utf-8")
+    run(project, out, questions_path, skip_regen=True)
+    assert target.read_text(encoding="utf-8") == "[]"  # untouched
+    (project / "mod.py").write_text("def changed():\n    return 1\n", encoding="utf-8")
+    run(project, out, questions_path, skip_regen=True)
+    assert "changed" in target.read_text(encoding="utf-8")
+
+
+@KNOWN_BUG
+def test_skip_regen_regenerates_when_the_questions_change(
+    project, tmp_path, questions_path
+):
+    out = tmp_path / "out"
+    run(project, out, questions_path)
+    questions = json.loads(Path(questions_path).read_text(encoding="utf-8"))
+    for question in questions:
+        question["text"] = question["text"].replace("Dependencies", "Imports")
+    edited = tmp_path / "questions.json"
+    edited.write_text(json.dumps(questions), encoding="utf-8")
+    run(project, out, str(edited), skip_regen=True)
+    rows = json.loads((out / "proj" / "mod.py.instruct.json").read_text("utf-8"))
+    assert any(row["instruction"].startswith("Imports") for row in rows)
+
+
+@KNOWN_BUG
+def test_llm_failure_is_reported_and_not_marked_done(
+    project, tmp_path, questions_path, monkeypatch
+):
+    config = make_model_config(FakeLLM(RuntimeError("boom")))
+    monkeypatch.setattr(p, "get_model", lambda pathname: config)
+    out = tmp_path / "out"
+    run(project, out, questions_path, use_llm=True, single_process=True)
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert report["failures"][0]["stage"] == "llm"
+    assert (out / "proj" / "mod.py.instruct.json").is_file()  # structure is kept
+    assert not (out / "proj" / "mod.py.instruct.json.sha1").exists()
+
+
+@KNOWN_BUG
+def test_init_file_with_definitions_is_processed(project, tmp_path, questions_path):
+    (project / "__init__.py").write_text("def setup():\n    return 1\n", "utf-8")
+    (project / "sub").mkdir()
+    (project / "sub" / "__init__.py").write_text("from .x import y\n", "utf-8")
+    out = tmp_path / "out"
+    run(project, out, questions_path)
+    assert (out / "proj" / "__init__.py.instruct.json").is_file()
+    assert not (out / "proj" / "sub" / "__init__.py.instruct.json").exists()
+
+
+def test_outputs_of_a_deleted_source_are_pruned(project, tmp_path, questions_path):
+    (project / "gone.py").write_text("def g():\n    return 1\n", encoding="utf-8")
+    out = tmp_path / "out"
+    run(project, out, questions_path)
+    assert (out / "proj" / "gone.py.instruct.json").is_file()
+    (project / "gone.py").unlink()
+    run(project, out, questions_path)
+    assert not list((out / "proj").glob("gone.py.*"))
+
+
+@KNOWN_BUG
+def test_same_named_project_does_not_prune_anothers_outputs(
+    tmp_path, questions_path
+):
+    out = tmp_path / "out"
+    for parent, module in (("one", "a.py"), ("two", "b.py")):
+        source = tmp_path / parent / "src"
+        source.mkdir(parents=True)
+        (source / module).write_text("def f():\n    return 1\n", encoding="utf-8")
+        run(source, out, questions_path)
+    assert (out / "src" / "a.py.instruct.json").is_file()
+    assert (out / "src" / "b.py.instruct.json").is_file()
+
+
+# --- CLI --------------------------------------------------------------------
+
+
+def parse(*args: str) -> dict:
+    return p.parse_args(["py2dataset.py", *args])
+
+
+def test_cli_defaults_and_value_forms():
+    assert parse()["start"] == "." and parse()["use_llm"] is False
+    assert parse("--start", "repo", "--use_llm")["use_llm"] is True
+    assert parse("--start=repo")["start"] == "repo"
+    assert parse("--quiet=false")["quiet"] is False
+
+
+def test_cli_keeps_an_unquoted_path_with_spaces():
+    # What a Windows shell hands over for: --start C:\My Repo --quiet
+    params = parse("--start", "C:\\My", "Repo", "--quiet")
+    assert params["start"] == "C:\\My Repo" and params["quiet"] is True
+
+
+@KNOWN_BUG
+def test_cli_rejects_an_unknown_flag():
+    with pytest.raises(SystemExit):
+        parse("--start", "repo", "--use-llm")
+
+
+@KNOWN_BUG
+def test_cli_boolean_takes_an_explicit_false():
+    assert parse("--use_llm", "false")["use_llm"] is False
+
+
+@KNOWN_BUG
+def test_cli_value_may_contain_a_flag_lookalike():
+    params = parse("--start", "my --quiet dir")
+    assert params["start"] == "my --quiet dir" and params["quiet"] is False
+
+
+@KNOWN_BUG
+def test_clone_directory_keeps_the_full_repository_name():
+    name = p.repo_name_from_url
+    assert name("https://github.com/QuantEcon/QuantEcon.py") == "QuantEcon.py"
+    assert name("https://github.com/socketio/socket.io/") == "socket.io"
+    assert name("https://github.com/a/b.git") == "b"
