@@ -350,6 +350,7 @@ def write_call_graph_html(file_details: Dict, title: str, output_file: Path) -> 
     The page lays nodes out by call depth and lets the reader search, hide
     library and builtin calls (typically most of the graph), and click a
     definition to see its callers, callees, signature, docstring and source.
+    A second view shows the file's logic flow as a collapsible outline.
     Everything is inline - no network access, no dependencies.
     """
     graph = file_details["file_info"]["entire_code_graph"]
@@ -386,7 +387,9 @@ def write_call_graph_html(file_details: Dict, title: str, output_file: Path) -> 
         for edge in graph["edges"]
     ]
     # "</" must not appear inside a <script> block.
-    data = json.dumps({"nodes": nodes, "edges": edges}).replace("</", "<\\/")
+    flow = file_details["file_info"].get("logic_flow", [])
+    data = json.dumps({"nodes": nodes, "edges": edges, "flow": flow})
+    data = data.replace("</", "<\\/")
     page = CALL_GRAPH_TEMPLATE.read_text(encoding="utf-8")
     page = page.replace("__TITLE__", escape(title)).replace("/*DATA*/null", data)
     output_file.write_text(page, encoding="utf-8")
@@ -399,15 +402,15 @@ def save_python_data(
     output_dir: str,
     instruct: bool = False,
 ) -> None:
-    """Save per-file outputs: .details.yaml, .code_details.yaml, .puml and
-    .summary.puml (PlantUML sources), .entire_code_graph.html, and - only when
-    `instruct` is set - .instruct.json.
+    """Save per-file outputs: .details.yaml, .code_details.yaml, the two
+    PlantUML sources, .entire_code_graph.html, and - only when `instruct` is
+    set - .instruct.json.
 
-    Two diagrams are written per file: .puml renders every statement, and
-    .summary.puml keeps only definitions, their signatures and their internal
-    calls. Large modules produce a full diagram that is neither readable nor
-    small enough for the PlantUML web renderer, which carries the diagram in
-    the URL; the summary stays usable at any file size.
+    Two diagrams are written per file. .detailed.puml draws every statement,
+    one definition at a time. .summary.puml is the logic flow: it starts at
+    the entry point, keeps only the branches and loops that lead to a call
+    into the file's own code, and follows those calls. The same flow is kept
+    in .details.yaml as file_info.logic_flow.
 
     The plant_uml fields and control_flow_structure are popped from file_details
     before writing .details.yaml to keep the YAML compact - the canonical
@@ -433,7 +436,9 @@ def save_python_data(
 
     # Standalone PlantUML source files
     if plant_uml:
-        (output_subdir / f"{base_name}.puml").write_text(plant_uml, encoding="utf-8")
+        (output_subdir / f"{base_name}.detailed.puml").write_text(
+            plant_uml, encoding="utf-8"
+        )
     if plant_uml_summary:
         (output_subdir / f"{base_name}.summary.puml").write_text(
             plant_uml_summary, encoding="utf-8"
@@ -971,11 +976,6 @@ def code_graph(
 #   return  {value, calls}                raise   {text, calls}
 
 PUML_MAX_LABEL = 80
-
-# Section separator. `==label==` is sequence-diagram syntax and is rejected by
-# the activity parser; `--label--` is the activity-diagram form. Verified
-# against PlantUML 1.2026.6 with -checkonly.
-PUML_SECTION = "-- {label} --"
 
 # todo4/todo8/todo10: color is the encoding - one hue per element category.
 PUML_COLOR = {
@@ -1520,6 +1520,19 @@ class PlantUMLRenderer:
 
     _render_import = _render_stmt
 
+    def _render_call(self, node: dict) -> None:
+        """A logic-flow call: an activity, plus the callee's flow if expanded."""
+        callee, name = node["callee"], node["name"]
+        prefix = "new " if callee == "class" else ""
+        label = f"{prefix}<b>{self._short(name)}</b>({self._short(', '.join(node['args']))})"
+        if not node.get("body"):
+            self._activity(label, PUML_CALL[callee][2])
+            return
+        self._open_partition(name, PUML_COLOR[callee])
+        self._activity(label, PUML_CALL[callee][2])
+        self.render_nodes(node["body"])
+        self._close_partition()
+
     def _render_return(self, node: dict) -> None:
         self._render_calls(node.get("calls", []))
         value = self._label(node.get("value", ""))
@@ -1665,8 +1678,14 @@ class PlantUMLRenderer:
 
     # --- document assembly ---
 
-    def render_document(self, structure: List[dict]) -> str:
-        """Render a complete @startuml..@enduml activity diagram."""
+    def render_document(
+        self, sections: List[Tuple[str, List[dict], Optional[str]]]
+    ) -> str:
+        """Render a complete @startuml..@enduml activity diagram.
+
+        `sections` is a list of (title, nodes, wrapper): a section with a
+        wrapper is drawn inside a partition of that color and title.
+        """
         self.lines, self.depth, self.scope_stack = [], 0, []
         self.emit("@startuml")
         if self.title:
@@ -1674,188 +1693,195 @@ class PlantUMLRenderer:
         for style in PUML_STYLE:
             self.emit(style)
         self.emit("start")
-
-        sections = bucket_top_level(structure)
-        if not any(sections.values()):
-            self.emit(":empty module;")
-        else:
-            # todo9/todo10: grouped, separated, in execution reading order.
-            # Module Body precedes the definitions because it is what actually
-            # runs on import - the `if __name__ == "__main__":` entry point -
-            # and reorganize_control_flow hoists whatever it calls to the front
-            # of Functions, so the diagram opens the way the program does.
-            self._emit_section("Imports and Globals", sections["globals"], "globals")
-            self._emit_section("Module Body", sections["module"], "module")
-            self._emit_section("Functions", sections["functions"], None)
-            self._emit_section("Classes", sections["classes"], None)
-
+        if not any(nodes for _, nodes, _ in sections):
+            self.emit(":nothing to show;")
+        for title, nodes, wrapper in sections:
+            if nodes and wrapper:
+                self._open_partition(title, PUML_COLOR[wrapper])
+                self.render_nodes(nodes)
+                self._close_partition()
+            else:
+                self.render_nodes(nodes)
         self.emit("stop")
         self.emit("@enduml")
         return "\n".join(self.lines) + "\n"
 
-    def _emit_section(
-        self, header: str, nodes: List[dict], wrapper: Optional[str]
-    ) -> None:
-        """Emit a separator plus the section's nodes, optionally in a partition."""
-        if not nodes:
-            return
-        self.emit(PUML_SECTION.format(label=header))
-        if wrapper:
-            self._open_partition(header, PUML_COLOR[wrapper])
-            self.render_nodes(nodes)
-            self._close_partition()
-        else:
-            self.render_nodes(nodes)
 
+def detailed_sections(
+    structure: List[dict],
+) -> List[Tuple[str, List[dict], Optional[str]]]:
+    """Sections of the detailed diagram: every statement of the file.
 
-def bucket_top_level(structure: List[dict]) -> Dict[str, List[dict]]:
-    """Split top-level IR nodes into diagram sections."""
-    sections: Dict[str, List[dict]] = {
-        "globals": [],
-        "functions": [],
-        "classes": [],
-        "module": [],
-    }
+    Module Body precedes the definitions because it is what actually runs -
+    the `if __name__ == "__main__":` entry point - and reorganize_control_flow
+    hoists whatever it calls to the front of the functions, so the diagram
+    opens the way the program does.
+    """
+    by_kind: Dict[str, List[dict]] = {}
     for node in structure or []:
         kind = node.get("kind")
+        bucket = kind if kind in ("def", "class") else "module"
         if kind in ("import", "stmt"):
-            sections["globals"].append(node)
-        elif kind == "def":
-            sections["functions"].append(node)
-        elif kind == "class":
-            sections["classes"].append(node)
-        else:
-            sections["module"].append(node)
-    return sections
+            bucket = "globals"
+        by_kind.setdefault(bucket, []).append(node)
+    return [
+        ("Imports and Globals", by_kind.get("globals", []), "globals"),
+        ("Module Body", by_kind.get("module", []), "module"),
+        ("Functions", by_kind.get("def", []), None),
+        ("Classes", by_kind.get("class", []), None),
+    ]
 
 
 # ============================================================
-# Summary Diagram
+# Logic Flow (the summary diagram)
 # ============================================================
 #
-# A full activity diagram renders every statement. For a large module that is
-# both unreadable (py2dataset.py itself is ~1,100 activities) and too large for
-# the PlantUML web renderer, which carries the whole diagram in the URL. The
-# summary keeps the structural skeleton - one partition per definition, its
-# signature note, and its internal call arrows - and replaces each body with a
-# single tally activity.
+# The detailed diagram draws every statement, one definition at a time. The
+# logic flow answers "what does this file do": it starts where execution
+# starts, keeps only the branches and loops that lead to a call into this
+# file's own code, and follows each such call into the function it reaches.
+#
+# It is an IR of its own, built from the control-flow IR:
+#   call  {callee: function|method|class, name, args, body}   body is the
+#         callee's own flow when it is expanded here, else []
+#   if / loop / try / match   as in the control-flow IR, bodies pruned
 
-# key -> (singular, plural) for the tally label
-_SUMMARY_KINDS = (
-    ("statements", "statement", "statements"),
-    ("branches", "branch", "branches"),
-    ("loops", "loop", "loops"),
-    ("try_blocks", "try block", "try blocks"),
-    ("matches", "match", "matches"),
-    ("returns", "return", "returns"),
-    ("raises", "raise", "raises"),
-)
-
-# IR kind -> tally key
-_SUMMARY_TALLY = {
-    "stmt": "statements",
-    "import": "statements",
-    "if": "branches",
-    "loop": "loops",
-    "try": "try_blocks",
-    "match": "matches",
-    "return": "returns",
-    "raise": "raises",
-}
+# How many calls deep the flow follows before it stops expanding. Each
+# function is expanded once, where it is first reached within this depth.
+FLOW_DEPTH = 4
 
 
-def _summary_label(stats: Dict[str, int]) -> str:
-    """Render a tally dict as '12 statements | 3 branches | 1 loop'."""
-    parts = []
-    for key, singular, plural in _SUMMARY_KINDS:
-        count = stats.get(key, 0)
-        if count:
-            parts.append(f"{count} {singular if count == 1 else plural}")
-    return " | ".join(parts)
+def build_logic_flow(structure: List[dict], resolver: CallResolver) -> List[dict]:
+    """Build the logic flow of a file as a list of {title, flow} sections.
 
-
-def _collect_summary(
-    body: List[dict],
-    stats: Dict[str, int],
-    calls: List[Tuple[str, List[str]]],
-    nested: List[dict],
-) -> None:
-    """Tally control flow in `body`, gathering its calls and nested definitions.
-
-    Nested definitions are set aside rather than descended into: they become
-    their own partitions, so their contents must not inflate the parent's tally.
+    A script has one section, its entry point (the module-level code). A file
+    with no module-level calls - most library modules - gets one section per
+    function or method that nothing else in the file calls.
     """
-    for node in body or []:
-        kind = node.get("kind")
-        if kind in ("def", "class"):
-            nested.append(node)
-            continue
-        tally = _SUMMARY_TALLY.get(kind)
-        if tally:
-            stats[tally] = stats.get(tally, 0) + 1
-        calls.extend(node.get("calls") or [])
+    definitions: Dict[str, dict] = {}
+
+    def collect(nodes: List[dict]) -> None:
+        for node in nodes:
+            if node.get("kind") == "def":
+                definitions[node["qualname"]] = node
+            collect(ir_children(node))
+
+    collect(structure)
+    expanded: Set[str] = set()
+
+    def header_calls(node: dict) -> List[Tuple[str, List[str]]]:
+        """Calls made by a node itself: its statement, test or loop header."""
+        calls = list(node.get("calls") or [])
         for branch in node.get("branches") or []:
-            calls.extend(branch.get("calls") or [])
-        _collect_summary(ir_children(node), stats, calls, nested)
+            calls += branch.get("calls") or []
+        return calls
 
+    def call_nodes(calls: List, caller: str, depth: int) -> List[dict]:
+        """One `call` node per distinct internal callee, expanded if new."""
+        nodes: List[dict] = []
+        for target, args in calls:
+            kind, name = resolver.resolve(caller, target)
+            if kind == "external" or any(node["name"] == name for node in nodes):
+                continue
+            # Instantiating a class runs its __init__.
+            owner = f"{name}.__init__" if kind == "class" else name
+            body: List[dict] = []
+            if owner in definitions and owner not in expanded and depth < FLOW_DEPTH:
+                expanded.add(owner)
+                body = prune(definitions[owner]["body"], owner, depth + 1)
+            nodes.append(
+                {
+                    "kind": "call",
+                    "callee": kind,
+                    "name": name,
+                    "args": args,
+                    "body": body,
+                }
+            )
+        return nodes
 
-def _summarize_definition(node: dict) -> dict:
-    """Replace a definition's body with a tally activity plus its nested defs."""
-    if node.get("kind") not in ("def", "class"):
-        return node
-    stats: Dict[str, int] = {}
-    calls: List[Tuple[str, List[str]]] = []
-    nested: List[dict] = []
-    _collect_summary(node.get("body") or [], stats, calls, nested)
+    def prune(nodes: List[dict], caller: str, depth: int) -> List[dict]:
+        """Keep internal calls and the control structures that lead to them."""
+        flow: List[dict] = []
+        for node in nodes:
+            kind = node.get("kind")
+            if kind in ("def", "class"):
+                continue  # shown where it is called, not where it is defined
+            flow += call_nodes(header_calls(node), caller, depth)
+            if kind == "if":
+                branches = [
+                    {
+                        **branch,
+                        "calls": [],
+                        "body": prune(branch["body"], caller, depth),
+                    }
+                    for branch in node["branches"]
+                ]
+                while branches and not branches[-1]["body"]:
+                    branches.pop()
+                if branches:
+                    flow.append({"kind": "if", "branches": branches})
+            elif kind == "loop":
+                body = prune(node["body"], caller, depth)
+                orelse = prune(node["orelse"], caller, depth)
+                if body or orelse:
+                    flow.append({**node, "calls": [], "body": body, "orelse": orelse})
+            elif kind == "try":
+                parts = {
+                    key: prune(node[key], caller, depth)
+                    for key in ("body", "orelse", "finalbody")
+                }
+                handlers = [
+                    {**handler, "body": prune(handler["body"], caller, depth)}
+                    for handler in node["handlers"]
+                ]
+                if any(handler["body"] for handler in handlers):
+                    flow.append({"kind": "try", **parts, "handlers": handlers})
+                else:  # the handlers call nothing: the try is not a branch here
+                    flow += parts["body"] + parts["orelse"] + parts["finalbody"]
+            elif kind == "match":
+                cases = [
+                    {**case, "body": prune(case["body"], caller, depth)}
+                    for case in node["cases"]
+                ]
+                if any(case["body"] for case in cases):
+                    flow.append({**node, "cases": cases})
+            else:  # `with` only groups statements; plain statements have no children
+                flow += prune(ir_children(node), caller, depth)
+        return flow
 
-    body: List[dict] = []
-    label = _summary_label(stats)
-    if label or calls:
-        body.append({"kind": "stmt", "text": label or "calls", "calls": calls})
-    body.extend(_summarize_definition(child) for child in nested)
+    entry = prune(structure, "", 0)
+    if entry:
+        return [{"title": "Entry point", "flow": entry}]
 
-    summarized = dict(node)
-    summarized["body"] = body
-    return summarized
-
-
-def summarize_control_flow(structure: List[dict]) -> List[dict]:
-    """Collapse statement detail, keeping definitions, calls and body tallies."""
-    definitions, globals_nodes, module_nodes = [], [], []
-    for node in structure or []:
-        kind = node.get("kind")
-        if kind in ("def", "class"):
-            definitions.append(node)
-        elif kind in ("import", "stmt"):
-            globals_nodes.append(node)
-        else:
-            module_nodes.append(node)
-
-    summary: List[dict] = []
-    # "stmt" buckets to Imports and Globals; any other kind buckets to Module Body.
-    for nodes, kind, fallback in (
-        (globals_nodes, "stmt", "module globals"),
-        (module_nodes, "module_summary", "module body"),
-    ):
-        if not nodes:
-            continue
-        stats: Dict[str, int] = {}
+    def all_calls(nodes: List[dict]) -> List[Tuple[str, List[str]]]:
         calls: List[Tuple[str, List[str]]] = []
-        nested: List[dict] = []
-        _collect_summary(nodes, stats, calls, nested)
-        summary.append(
-            {"kind": kind, "text": _summary_label(stats) or fallback, "calls": calls}
-        )
-        summary.extend(_summarize_definition(child) for child in nested)
+        for node in nodes:
+            if node.get("kind") not in ("def", "class"):
+                calls += header_calls(node) + all_calls(ir_children(node))
+        return calls
 
-    summary.extend(_summarize_definition(node) for node in definitions)
-    return summary
+    called = set()
+    for qualname, definition in definitions.items():
+        for target, _ in all_calls(definition["body"]):
+            kind, name = resolver.resolve(qualname, target)
+            called.add(f"{name}.__init__" if kind == "class" else name)
+    sections = []
+    for qualname, definition in definitions.items():
+        if qualname in called or qualname in expanded:
+            continue
+        expanded.add(qualname)
+        flow = prune(definition["body"], qualname, 1)
+        if flow:
+            sections.append({"title": qualname, "flow": flow})
+    return sections
 
 
 def get_code_graph(
     file_summary: dict, file_ast: ast.AST, resolver: CallResolver, title: str = ""
-) -> Tuple[dict, List[dict], str, str]:
-    """Build entire_code_graph, control_flow_structure, and both PlantUML sources."""
+) -> Tuple[dict, List[dict], str, str, List[dict]]:
+    """Build the call graph, the control-flow IR, the detailed and summary
+    PlantUML sources, and the logic flow the summary is drawn from."""
     try:
         entire_code_graph = code_graph(file_summary, resolver)
     except Exception as e:
@@ -1866,18 +1892,26 @@ def get_code_graph(
         structure = reorganize_control_flow(
             entire_code_graph, build_control_flow(file_ast.body)
         )
-        plant_uml = PlantUMLRenderer(resolver, title).render_document(structure)
+        logic_flow = build_logic_flow(structure, resolver)
+        plant_uml = PlantUMLRenderer(resolver, f"{title} (detailed)").render_document(
+            detailed_sections(structure)
+        )
         plant_uml_summary = PlantUMLRenderer(
             resolver, f"{title} (summary)"
-        ).render_document(summarize_control_flow(structure))
+        ).render_document(
+            [(section["title"], section["flow"], "module") for section in logic_flow]
+        )
     except Exception as e:
         # A diagram failure must not cost the caller its code graph.
         logging.warning(f"Failed building control flow for {title}: {e}")
         structure = [{"kind": "stmt", "text": f"control flow unavailable: {e}"}]
-        plant_uml = PlantUMLRenderer(resolver, title).render_document(structure)
+        logic_flow = []
+        plant_uml = PlantUMLRenderer(resolver, title).render_document(
+            [("", structure, None)]
+        )
         plant_uml_summary = plant_uml
 
-    return entire_code_graph, structure, plant_uml, plant_uml_summary
+    return entire_code_graph, structure, plant_uml, plant_uml_summary, logic_flow
 
 
 # ============================================================
@@ -2172,7 +2206,7 @@ def get_python_file_details(file_path: str) -> Optional[Dict[str, Union[Dict, st
 
     file_summary = file_details["file_info"]["file_summary"]
     file_ast = file_details["file_info"]["file_ast"]
-    entire_code_graph, control_flow_structure, plant_uml, plant_uml_summary = (
+    entire_code_graph, control_flow_structure, plant_uml, plant_uml_summary, flow = (
         get_code_graph(
             file_summary,
             file_ast,
@@ -2184,6 +2218,7 @@ def get_python_file_details(file_path: str) -> Optional[Dict[str, Union[Dict, st
     file_details["file_info"]["control_flow_structure"] = control_flow_structure
     file_details["file_info"]["plant_uml"] = plant_uml
     file_details["file_info"]["plant_uml_summary"] = plant_uml_summary
+    file_details["file_info"]["logic_flow"] = flow
     file_details["file_info"]["file_summary"] = json.dumps(file_summary).replace(
         '"', ""
     )
@@ -2458,7 +2493,7 @@ def process_file_in_subprocess(params: Dict) -> Optional[Dict]:
     return failure
 
 
-def render_diagrams(output_dir: str, fmt: str = "svg") -> None:
+def render_diagrams(output_dir: str, fmt: str = "png") -> None:
     """Render every .puml under `output_dir` by delegating to render_puml.py.
 
     Imported lazily and failure is non-fatal: dataset generation must never
@@ -2553,7 +2588,7 @@ def py2dataset(
             (slower, bounded memory). Default: False.
         detailed: Per-code-object LLM analysis. Default: False.
         html: Also write HTML outputs. Default: False.
-        render: Also render .puml diagrams to .svg (needs Java). Default: False.
+        render: Also render .puml diagrams to .png (needs Java). Default: False.
         skip_regen: Skip files whose source and settings are unchanged.
             Default: False.
         instruct: Write <name>.py.instruct.json per file and the combined
@@ -2760,7 +2795,7 @@ CLI_OPTIONS = (
     (
         "render",
         False,
-        "Also render every .puml to .svg via render_puml.py (needs Java and "
+        "Also render every .puml to .png via render_puml.py (needs Java and "
         "plantuml.jar; skipped with a warning if either is missing).",
     ),
     ("I", False, "Interactive mode: prompt for each value."),

@@ -94,7 +94,41 @@ def test_diagram_is_a_complete_document(details):
     for key in ("plant_uml", "plant_uml_summary"):
         text = details["file_info"][key]
         assert text.startswith("@startuml\n") and text.endswith("@enduml\n")
-    assert "-- Module Body --" in details["file_info"]["plant_uml"]
+    assert 'partition #FFE8CC "Module Body"' in details["file_info"]["plant_uml"]
+
+
+def test_summary_diagram_is_the_logic_flow(details):
+    # Starts at the entry point, follows merge() into helper(), and keeps only
+    # what leads to an internal call - never a plain statement.
+    (section,) = details["file_info"]["logic_flow"]
+    assert section["title"] == "Entry point"
+    (branch,) = section["flow"]
+    assert branch["kind"] == "if" and branch["branches"][0]["label"].startswith(
+        "__name__"
+    )
+    (merge,) = branch["branches"][0]["body"]
+    assert (merge["kind"], merge["callee"], merge["name"]) == (
+        "call",
+        "function",
+        "merge",
+    )
+    assert [node["name"] for node in merge["body"]] == ["helper"]
+    summary = details["file_info"]["plant_uml_summary"]
+    assert "<b>merge</b>({}, {}, 1)" in summary and "<b>helper</b>(d)" in summary
+    assert "d = {" not in summary
+
+
+def test_logic_flow_of_a_library_file_starts_at_uncalled_functions(tmp_path):
+    source = tmp_path / "lib.py"
+    source.write_text(
+        "def low(x):\n    return x\n\n"
+        "def api(items):\n    for item in items:\n        low(item)\n    return 1\n",
+        encoding="utf-8",
+    )
+    flow = p.get_python_file_details(str(source))["file_info"]["logic_flow"]
+    assert [section["title"] for section in flow] == ["api"]
+    (loop,) = flow[0]["flow"]
+    assert loop["kind"] == "loop" and loop["body"][0]["name"] == "low"
 
 
 # --- dataset rows -----------------------------------------------------------
@@ -176,7 +210,7 @@ def test_run_writes_per_file_and_combined_outputs(project, tmp_path, questions_p
     for name in (
         "mod.py.details.yaml",
         "mod.py.code_details.yaml",
-        "mod.py.puml",
+        "mod.py.detailed.puml",
         "mod.py.summary.puml",
         "mod.py.entire_code_graph.html",
     ):

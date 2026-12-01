@@ -23,7 +23,8 @@ while (More .py files under --start?) is (yes)
     :get_python_file_details()
     - CodeVisitor: functions, classes, methods, constants
     - code_graph(): call graph, calls resolved by CallResolver
-    - build_control_flow() -> PlantUMLRenderer: full and summary diagrams;
+    - build_control_flow() -> PlantUMLRenderer: detailed diagram
+    - build_logic_flow(): the summary diagram and file_info.logic_flow;
 
     :DatasetGenerator.generate();
     while (More questions?) is (yes)
@@ -43,7 +44,7 @@ while (More .py files under --start?) is (yes)
     :save_python_data()
     - <name>.py.details.yaml (the complete record)
     - <name>.py.code_details.yaml
-    - <name>.py.puml and <name>.py.summary.puml
+    - <name>.py.summary.puml and <name>.py.detailed.puml
     - <name>.py.entire_code_graph.html (write_call_graph_html)
     - <name>.py.instruct.json, if instruct;
 
@@ -66,7 +67,7 @@ endwhile (done)
 - .html tables of the .json datasets, if html;
 
 if (render) then (yes)
-  :render_diagrams(): .puml -> .svg via render_puml.py (needs Java);
+  :render_diagrams(): .puml -> .png via render_puml.py (needs Java);
 else (no)
 endif
 

@@ -40,14 +40,14 @@ def find_java(explicit: str = "") -> Optional[str]:
     return str(bundled[0]) if bundled else None
 
 
-def collect_puml(start: Path, summary_only: bool, full_only: bool) -> List[Path]:
-    """Find .puml files under `start`, honouring the summary/full filters."""
+def collect_puml(start: Path, summary_only: bool, detailed_only: bool) -> List[Path]:
+    """Find .puml files under `start`, honouring the summary/detailed filters."""
     files = []
     for path in sorted(start.rglob("*.puml")):
         is_summary = path.name.endswith(".summary.puml")
         if summary_only and not is_summary:
             continue
-        if full_only and is_summary:
+        if detailed_only and is_summary:
             continue
         files.append(path)
     return files
@@ -101,12 +101,12 @@ CLI_OPTIONS = (
     ("start", "./dataset/", "Directory to scan for .puml files."),
     (
         "format",
-        "svg",
-        "png or svg. SVG is smaller, scales, keeps text selectable; large "
-        "activity diagrams exceed PNG limits.",
+        "png",
+        "png or svg. Use svg for the detailed diagram of a large module: a "
+        "PNG is cut off at --limit pixels.",
     ),
     ("summary_only", False, "Render only *.summary.puml."),
-    ("full_only", False, "Render only the full *.puml."),
+    ("detailed_only", False, "Render only *.detailed.puml."),
     ("java", "", "java executable. Default: java on PATH, else a JRE under ~/tools."),
     ("jar", str(DEFAULT_JAR), "plantuml.jar."),
     (
@@ -175,7 +175,7 @@ def main() -> None:
         logging.error(f"Not a directory: {start}")
         sys.exit(1)
 
-    files = collect_puml(start, params["summary_only"], params["full_only"])
+    files = collect_puml(start, params["summary_only"], params["detailed_only"])
     if not files:
         logging.warning(f"No .puml files found under {start}")
         sys.exit(0)

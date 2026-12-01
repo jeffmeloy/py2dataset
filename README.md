@@ -10,12 +10,13 @@ The datasets can be used to understand a codebase or to train language models. T
 - Search by name, and show or hide external library and builtin calls.
 - Click a definition to see what it calls, what calls it, its inputs, returns, docstring and source.
 - Narrow the view to a selection and its neighbours; drag to pan, scroll to zoom.
+- Switch to **Logic flow** for a collapsible outline of what the file does: where execution starts, the branches and loops that lead to a call into the file's own code, and each call followed into its function.
 
 The processing pipeline, rendered from the hand-written [py2dataset.uml](py2dataset.uml) (`java -jar plantuml.jar -tpng py2dataset.uml`):
 
 ![py2dataset pipeline](py2dataset.png)
 
-[py2dataset.summary.puml](py2dataset.summary.puml) is the generated activity diagram of the module itself.
+[py2dataset.summary.puml](py2dataset.summary.puml) is the generated logic-flow diagram of the module itself.
 
 ## Overview
 
@@ -26,7 +27,7 @@ py2dataset is a single script, `py2dataset.py`, with an optional companion, `ren
 - Parses each file via AST and a visitor to extract functions, classes, methods, calls, inputs, returns, variables and decorators
 - Emits instruction/input/output triplets answering each question, using code snippets as context
 - Optionally (`--use_llm`) invokes a language model to document each file's purpose
-- Builds an interactive HTML call graph per file, and a PlantUML activity diagram in full and summary form
+- Builds an interactive HTML call graph and logic-flow view per file, and PlantUML activity diagrams in summary and detailed form
 - Combines every file's output into composite datasets
 
 Output is deterministic: the same input produces byte-identical output across runs, images included.
@@ -63,7 +64,7 @@ python py2dataset.py <optional arguments>
 | `--document_code` | Write `document_code.json` | False |
 | `--sharegpt` | Write `sharegpt.json`; turn off with `--sharegpt=false` | True |
 | `--html` | Also write HTML versions of the JSON datasets | False |
-| `--render` | Also render every `.puml` to `.svg` (needs Java) | False |
+| `--render` | Also render every `.puml` to `.png` (needs Java) | False |
 | `--skip_regen` | Skip files whose source and settings (questions, `--instruct`, `--use_llm`, `--detailed`, model config) are unchanged since their last successful run | False |
 | `--I` | Interactive mode — prompts for each value | False |
 | `--version` | Print version and exit | |
@@ -112,12 +113,12 @@ Per Python file:
 |---|---|
 | `<name>.py.details.yaml` | Full AST breakdown |
 | `<name>.py.code_details.yaml` | Organized summary of code objects |
-| `<name>.py.puml` | PlantUML activity diagram, every statement |
-| `<name>.py.summary.puml` | Activity diagram, structure only |
+| `<name>.py.summary.puml` | PlantUML activity diagram of the logic flow |
+| `<name>.py.detailed.puml` | PlantUML activity diagram, every statement |
 | `<name>.py.entire_code_graph.html` | Interactive call graph (self-contained page) |
 | `<name>.py.details.yaml.sha1` | Hash of the source and run settings, for `--skip_regen` |
 | `<name>.py.instruct.json` | Instruction/input/output triplets (only with `--instruct`) |
-| `<name>.py.svg` / `<name>.py.summary.svg` | Rendered diagrams (requires `--render`) |
+| `<name>.py.summary.png` / `<name>.py.detailed.png` | Rendered diagrams (requires `--render`) |
 
 Composite datasets, combined across all files:
 
@@ -161,26 +162,27 @@ A `sharegpt.json` entry:
 
 ### Diagrams
 
-Two variants are written per file. The full `.puml` renders every statement; the `.summary.puml` keeps the structural skeleton — one partition per function, class and method, with signatures, return values and internal call arrows — and collapses each body to a tally. For a large module the full diagram is accurate but unreadable, and too large for the PlantUML web renderer; the summary stays usable at any size.
+Two diagrams are written per file.
 
-Both use PlantUML activity syntax: sections for imports, module body, functions and classes; colors distinguishing element kinds; `switch`/`case` for try/except; and distinct arrow styles for calls, method invocations and instantiations. Diagrams open with what the module actually executes — the `if __name__ == "__main__":` block and whatever it calls.
+- **Summary** (`.summary.puml`) is the logic flow. It starts where execution starts, keeps only the branches and loops that lead to a call into the file's own code, and follows each such call into the function it reaches, up to four calls deep. A file with no module-level calls, like most library modules, gets one flow per function that nothing else in the file calls. The same flow is stored in `details.yaml` as `file_info.logic_flow` and shown in the HTML page.
+- **Detailed** (`.detailed.puml`) draws every statement, one definition at a time: imports and globals, the module body, then functions and classes in execution order.
 
-Call graphs are written as self-contained HTML pages built from `call_graph_template.html`, which must sit next to `py2dataset.py`. Nodes are ranked by call depth so callers sit to the left of what they call. External library and builtin calls, typically most of the graph, are hidden until asked for.
+Both use PlantUML activity syntax, with colors distinguishing functions, methods and classes, and `switch`/`case` for try/except. Calls made through an object held in a variable (`generator.generate()`) cannot be resolved statically, so the flow does not follow them.
 
 ## Rendering diagrams
 
 `.puml` files are text. To get images, use `render_puml.py`:
 
 ```bash
-python render_puml.py --start ./dataset/ --format svg
+python render_puml.py --start ./dataset/
 ```
 
 | Argument | Description | Default |
 |---|---|---|
 | `--start <path>` | Directory to scan for `.puml` files | `./dataset/` |
-| `--format <fmt>` | `png` or `svg` | `svg` |
+| `--format <fmt>` | `png` or `svg` | `png` |
 | `--summary_only` | Render only `*.summary.puml` | False |
-| `--full_only` | Render only the full `*.puml` | False |
+| `--detailed_only` | Render only `*.detailed.puml` | False |
 | `--java <path>` | Java executable | auto-detected |
 | `--jar <path>` | `plantuml.jar` | `~/tools/plantuml.jar` |
 | `--limit <px>` | `PLANTUML_LIMIT_SIZE` | 65536 |
@@ -190,7 +192,7 @@ This needs a Java runtime and [plantuml.jar](https://github.com/plantuml/plantum
 
 `--render` on `py2dataset.py` runs the same step at the end of a generation, and downgrades to a warning if Java is unavailable.
 
-SVG is the better format for large modules: a full module diagram can exceed 80,000 pixels tall, past PNG's practical limits, and SVG keeps the text selectable.
+Summary diagrams render comfortably as PNG. For the detailed diagram of a large module use `--format svg`: it can exceed 80,000 pixels tall, and a PNG is cut off at `--limit` pixels (65,536 by default).
 
 ## Consolidating outputs
 
@@ -233,9 +235,9 @@ py2dataset documents itself. The `./example_datasets` directory holds its output
 
 ```bash
 python py2dataset.py --start . --output_dir ./example_datasets --use_llm --single_process --detailed
-python render_puml.py --start ./example_datasets --summary_only --format png
+python render_puml.py --start ./example_datasets --summary_only
 ```
 
 Open `example_datasets/py2dataset/py2dataset.py.entire_code_graph.html` for the interactive call graph, and `example_datasets/sharegpt.json` for the model-written documentation paired with the code.
 
-For the current API, read `py2dataset.py` — every public function carries a docstring, and `py2dataset.summary.puml` is the structural map of the whole module.
+For the current API, read `py2dataset.py` — every public function carries a docstring, and `py2dataset.html` is the map of the whole module.
