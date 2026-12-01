@@ -37,7 +37,6 @@ def answer(rows: list, prefix: str) -> str:
 # --- AST analysis -----------------------------------------------------------
 
 
-@KNOWN_BUG
 def test_inputs_cover_every_parameter_kind(details):
     assert details["functions"]["merge"]["function_inputs"] == [
         "a",
@@ -52,19 +51,16 @@ def test_inputs_cover_every_parameter_kind(details):
     assert method["method_defaults"] == ["'r'"]
 
 
-@KNOWN_BUG
 def test_class_attributes_include_plain_assignments(details):
     attributes = details["classes"]["C"]["class_attributes"]
     assert {"kind", "typed", "size"} <= set(attributes)
 
 
-@KNOWN_BUG
 def test_variables_cover_every_binding_form(details):
     variables = details["classes"]["C"]["class_method_open"]["method_variables"]
     assert {"a", "b", "total", "item", "handle", "f"} <= set(variables)
 
 
-@KNOWN_BUG
 def test_annotated_module_constant_is_recorded(details):
     assert details["file_info"]["file_constants"] == ["X=1", "Y=2"]
 
@@ -88,12 +84,10 @@ def test_call_graph_resolves_functions_and_self_calls(details):
     assert ("C.run", "C.open") in found
 
 
-@KNOWN_BUG
 def test_self_call_in_nested_class_resolves_to_its_own_method(details):
     assert ("Outer.Inner.a", "Outer.Inner.b") in edges(details)
 
 
-@KNOWN_BUG
 def test_bare_call_is_not_drawn_as_a_method_call(details):
     # `open(path)` inside C.open is the builtin, not C.open calling itself.
     puml = details["file_info"]["plant_uml"]

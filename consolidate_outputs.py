@@ -249,7 +249,10 @@ def reanalyze(code: str) -> Optional[Dict]:
         tree = ast.parse(code)
         visitor = module.CodeVisitor(code, tree)
         visitor.analyze()
-        graph = module.code_graph(visitor.file_info["file_summary"])
+        graph = module.code_graph(
+            visitor.file_info["file_summary"],
+            module.CallResolver(visitor.functions, visitor.classes),
+        )
     except Exception:  # Python 2 syntax, or anything else the analyser rejects
         return None
     return {

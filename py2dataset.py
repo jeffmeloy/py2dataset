@@ -36,7 +36,7 @@ Requires Python 3.10+.
 Version: 3.1.0
 """
 
-__version__ = "3.1.0"
+__version__ = "3.2.0"
 
 # ============================================================
 # Imports
@@ -58,7 +58,7 @@ import textwrap
 import tokenize
 from pathlib import Path
 from html import escape
-from typing import Dict, Iterator, List, Set, Union, Optional, Tuple
+from typing import Dict, Iterator, List, NamedTuple, Set, Union, Optional, Tuple
 from multiprocessing import Process, Queue
 
 import yaml
@@ -498,34 +498,6 @@ def quantize_png(path: Path) -> None:
         logging.warning(f"Could not quantize {path.name}: {e}")
 
 
-def classify_graph_nodes(file_details: Dict, nodes) -> Dict[str, str]:
-    """Label each graph node function / class / method / external.
-
-    Everything the module does not define is external - a call out to a library
-    or builtin. Those are leaves and get styled down so the module's own
-    structure stays legible.
-    """
-    functions = set(file_details.get("functions", {}))
-    class_details = file_details.get("classes", {})
-    methods = {
-        f"{class_name}.{key[len('class_method_') :]}"
-        for class_name, class_info in class_details.items()
-        for key in class_info
-        if key.startswith("class_method_")
-    }
-    kinds = {}
-    for node in nodes:
-        if node in class_details:
-            kinds[node] = "class"
-        elif node in methods:
-            kinds[node] = "method"
-        elif node in functions:
-            kinds[node] = "function"
-        else:
-            kinds[node] = "external"
-    return kinds
-
-
 def build_call_graph(file_details: Dict) -> nx.DiGraph:
     """Rebuild the entire_code_graph dict as a networkx DiGraph."""
     graph_type = "entire_code_graph"
@@ -558,7 +530,11 @@ def create_code_graph(file_details: Dict, base_name: str, output_subdir: Path) -
     if not G.nodes:
         return  # nothing to draw; skip the blank PNG
 
-    kinds = classify_graph_nodes(file_details, G.nodes)
+    # Anything the module does not define is external - a library or builtin
+    # call. Those are leaves and get styled down so the module's own structure
+    # stays legible.
+    resolver = CallResolver(file_details["functions"], file_details["classes"])
+    kinds = {node: resolver.kind(node) for node in G.nodes}
     graph_type = "entire_code_graph"
     _render_call_graph(G, kinds, output_subdir / f"{base_name}.{graph_type}.png")
 
@@ -1054,16 +1030,14 @@ class DatasetGenerator:
 
         elif question_type == "method":
             for class_name, class_info in self.file_details["classes"].items():
-                for key, method_info in class_info.items():
-                    if key.startswith("class_method_"):
-                        method_name = f"{class_name}.{key[len('class_method_') :]}"
-                        context = f"```python\n{method_info['method_code']}\n```"
-                        query = question_text.format(
-                            filename=self.base_name,
-                            class_name=class_name,
-                            method_name=method_name,
-                        )
-                        self.process_question(question_id, query, context, method_info)
+                for name, method_info in methods_of(class_info):
+                    context = f"```python\n{method_info['method_code']}\n```"
+                    query = question_text.format(
+                        filename=self.base_name,
+                        class_name=class_name,
+                        method_name=f"{class_name}.{name}",
+                    )
+                    self.process_question(question_id, query, context, method_info)
         else:  # function or class
             for name, info in self.file_details[
                 self.QUESTION_MAPPING[question_type]
@@ -1117,121 +1091,118 @@ def get_python_datasets(
 # ============================================================
 
 
+METHOD_KEY = "class_method_"  # a class's details dict holds each method under this prefix
+
+
+def methods_of(class_info: Dict) -> Iterator[Tuple[str, Dict]]:
+    """Yield (method name, method details) for each method of a class."""
+    for key, value in class_info.items():
+        if key.startswith(METHOD_KEY):
+            yield key[len(METHOD_KEY) :], value
+
+
+class CallResolver:
+    """Decide what a name in this file refers to.
+
+    The one place that answers "is this call internal, and to what?" - the call
+    graph, both PlantUML diagrams and the graph colouring all ask here, so they
+    cannot disagree. Names are the qualified names CodeVisitor assigns:
+    `func`, `outer.inner`, `Class`, `Class.method`, `Class.method.helper`.
+    """
+
+    def __init__(self, functions: Dict[str, Dict], classes: Dict[str, Dict]) -> None:
+        self.functions = set(functions)
+        self.classes = set(classes)
+        self.methods = {
+            f"{class_name}.{method_name}"
+            for class_name, class_info in classes.items()
+            for method_name, _ in methods_of(class_info)
+        }
+
+    def kind(self, name: str) -> str:
+        """function / class / method, or external for anything not defined here."""
+        if name in self.classes:
+            return "class"
+        if name in self.methods:
+            return "method"
+        if name in self.functions:
+            return "function"
+        return "external"
+
+    def owner_class(self, caller: str) -> str:
+        """The innermost class enclosing `caller` ('' when there is none)."""
+        owners = [
+            name
+            for name in self.classes
+            if caller == name or caller.startswith(f"{name}.")
+        ]
+        return max(owners, key=len, default="")
+
+    def resolve(self, caller: str, target: str) -> Tuple[str, str]:
+        """Resolve a call made in `caller` to (kind, qualified name).
+
+        `self.x` resolves against the caller's own class, and a bare name
+        resolves innermost-first through the helpers nested in the caller and
+        its enclosing functions. A bare name is never a sibling method: inside
+        `C.open`, `open(path)` is the builtin. Unresolved targets come back as
+        ("external", target).
+        """
+        if target.startswith("self."):
+            owner = self.owner_class(caller)
+            qualified = f"{owner}.{target[len('self.') :]}"
+            if owner and qualified in self.methods:
+                return "method", qualified
+        scope = caller
+        while scope:
+            candidate = f"{scope}.{target}"
+            if candidate in self.functions:
+                return "function", candidate
+            scope = scope.rpartition(".")[0]
+        return self.kind(target), target
+
+
 def code_graph(
-    file_summary: Dict[str, Union[Dict, str]],
+    file_summary: Dict[str, Union[Dict, str]], resolver: CallResolver
 ) -> Dict[str, Union[List[str], List[Dict]]]:
     """Build a directed graph of function/method/class calls from file_summary."""
     G = nx.DiGraph()
 
-    # Lookups for function and class-method details
-    function_lookup: Dict[str, dict] = {}
-    for function_def in file_summary["function_defs"]:
-        function_lookup.update(function_def)
+    def signature_data(signature: Optional[dict]) -> dict:
+        """Edge annotations describing the callee: its inputs and returns."""
+        if not signature:
+            return {}
+        return {
+            "target_inputs": signature.get("inputs"),
+            # sorted, not list(set(...)): set order varies per process with
+            # hash randomization, which would make output non-reproducible.
+            "target_returns": sorted(set(signature.get("returns", []))),
+        }
 
-    class_method_lookup: Dict[str, dict] = {}
+    # Details of every caller and callee, by qualified name. Classes and their
+    # methods become nodes first, then functions, then externals as called.
+    details: Dict[str, dict] = {}
     for class_def in file_summary["class_defs"]:
         for class_name, class_details in class_def.items():
             G.add_node(class_name)
             for method_name, method_details in class_details["method_defs"].items():
                 qualified = f"{class_name}.{method_name}"
-                G.add_node(qualified)
-                class_method_lookup[qualified] = method_details
-                G.add_edge(class_name, qualified)
+                details[qualified] = method_details
+                G.add_edge(class_name, qualified, **signature_data(method_details))
+    for function_def in file_summary["function_defs"]:
+        details.update(function_def)
+        G.add_nodes_from(function_def)
 
-    def get_edge_data(
-        target_details: Optional[dict], source_details: Optional[dict], target: str
-    ) -> dict:
-        """Annotate an edge with the callee's signature, or the real call args."""
-        edge_data = {}
-        if target_details:
-            edge_data["target_inputs"] = target_details.get("inputs")
-            # sorted, not list(set(...)): set order varies per process with
-            # hash randomization, which made output non-reproducible.
-            edge_data["target_returns"] = sorted(set(target_details.get("returns", [])))
-        if (
-            source_details
-            and "call_inputs" in source_details
-            and target in source_details["call_inputs"]
-        ):
-            edge_data["target_inputs"] = source_details["call_inputs"][target]
-        return edge_data
-
-    def add_edge_with_data(
-        source: str, target: str, init_method: Optional[str] = None
-    ) -> None:
-        """Add source -> target, resolving instantiations to the class __init__."""
-        target_details = class_method_lookup.get(
-            init_method or target
-        ) or function_lookup.get(target)
-        source_details = function_lookup.get(source) or class_method_lookup.get(source)
-        G.add_edge(
-            source,
-            target,
-            **get_edge_data(target_details, source_details, target),
-        )
-
-    def resolve_nested(source_name: str, called: str) -> Optional[str]:
-        """Resolve a bare name to a helper defined in the caller or an enclosing scope.
-
-        Nested functions are keyed `outer.inner`, and Python resolves a name
-        innermost-first: `walk` inside `own_nodes` is `own_nodes.walk`, and
-        `walk` inside that helper is its own recursive call.
-        """
-        scope = source_name
-        while scope:
-            candidate = f"{scope}.{called}"
-            if candidate in function_lookup:
-                return candidate
-            scope = scope.rpartition(".")[0]
-        return None
-
-    def add_edges_for_calls(source_name: str, calls: List[str]) -> None:
-        """Add an edge for each call, resolving `self.x` against the caller's class."""
-        class_names = [next(iter(c)) for c in file_summary["class_defs"]]
-        for called in calls:
-            called_class_name = called.split(".")[0]
-            if called.startswith("self."):
-                method_name = called.replace("self.", "")
-                qualified = f"{source_name.split('.')[0]}.{method_name}"
-                if qualified in class_method_lookup:
-                    add_edge_with_data(source_name, qualified)
-                    continue
-            nested = resolve_nested(source_name, called)
-            if nested is not None:
-                add_edge_with_data(source_name, nested)
-                continue
-            if (
-                called in function_lookup
-                or called in class_method_lookup
-                or f"{source_name.split('.')[0]}.{called}" in class_method_lookup
-            ):
-                add_edge_with_data(source_name, called)
-            elif called_class_name in class_names:
-                init_method = None
-                init_name = f"{called}.__init__"
-                if init_name in class_method_lookup:
-                    init_method = init_name
-                add_edge_with_data(source_name, called, init_method)
-            else:
-                G.add_node(called)
-                add_edge_with_data(source_name, called)
-
-    # Add function nodes and their call edges
-    for func_name in function_lookup:
-        G.add_node(func_name)
-    for func_name, details in function_lookup.items():
-        add_edges_for_calls(func_name, details["calls"])
-
-    # Add method call edges
-    for qualified, details in class_method_lookup.items():
-        add_edges_for_calls(qualified, details["calls"])
-
-    # Ensure all edges have full data
-    for edge in G.edges:
-        source, target = edge
-        target_details = function_lookup.get(target) or class_method_lookup.get(target)
-        source_details = function_lookup.get(source) or class_method_lookup.get(source)
-        G[source][target].update(get_edge_data(target_details, source_details, target))
+    for source, source_details in list(details.items()):
+        call_inputs = source_details.get("call_inputs") or {}
+        for called in source_details["calls"]:
+            kind, target = resolver.resolve(source, called)
+            # Instantiating a class is a call to its __init__.
+            data = signature_data(
+                details.get(f"{target}.__init__" if kind == "class" else target)
+            )
+            if called in call_inputs:
+                data["target_inputs"] = call_inputs[called]  # the real arguments
+            G.add_edge(source, target, **data)
 
     return {
         "nodes": list(G.nodes),
@@ -1283,9 +1254,6 @@ PUML_COLOR = {
     "finally": "#F3F0FF",
     "return": "#B2F2BB",
     "raise": "#FFC9C9",
-    "call": "#DBE4FF",
-    "method_call": "#E5DBFF",
-    "new": "#FFDEEB",
 }
 
 # Call-graph node styling, keyed by what the node is. Shares the diagram palette
@@ -1303,10 +1271,11 @@ GRAPH_NODE_STYLE = {
 GRAPH_EDGE_LABEL_MAX = 40
 
 # todo6: a distinct arrow style per call type.
-PUML_ARROW = {
-    "call": ("-[#1971C2]->", "calls"),
-    "method_call": ("-[#6741D9,dashed]->", "invokes"),
-    "new": ("-[#C92A2A,dotted]->", "instantiates"),
+# Keyed by what CallResolver says the callee is: (arrow, verb, activity color).
+PUML_CALL = {
+    "function": ("-[#1971C2]->", "calls", "#DBE4FF"),
+    "method": ("-[#6741D9,dashed]->", "invokes", "#E5DBFF"),
+    "class": ("-[#C92A2A,dotted]->", "instantiates", "#FFDEEB"),
 }
 
 PUML_STYLE = (
@@ -1371,61 +1340,124 @@ def call_tuples(node: ast.AST, scoped: bool = True) -> List[Tuple[str, List[str]
     ]
 
 
-def _owner(class_stack: List[str]) -> str:
-    """Innermost enclosing class name ('' inside a function scope)."""
-    return class_stack[-1] if class_stack else ""
+def argument_names(args: ast.arguments) -> List[str]:
+    """Every parameter name of a signature, in declaration order.
+
+    `args.args` alone is only the plain positional-or-keyword parameters:
+    `def f(a, b, /, c, *rest, key=None, **extra)` has six, not one.
+    """
+    names = [arg.arg for arg in args.posonlyargs + args.args]
+    if args.vararg:
+        names.append(args.vararg.arg)
+    names += [arg.arg for arg in args.kwonlyargs]
+    if args.kwarg:
+        names.append(args.kwarg.arg)
+    return names
 
 
-def build_control_flow(
-    nodes: List[ast.AST], class_stack: Optional[List[str]] = None
-) -> List[dict]:
+def bound_names(nodes: List[ast.AST]) -> List[str]:
+    """Names bound by the statements in `nodes`, in source order.
+
+    Covers assignment in all its forms: plain, annotated, augmented, tuple
+    unpacking, loop targets, `with ... as` and the walrus. Comprehension
+    targets are left out - they are scoped to the comprehension.
+    """
+    targets: List[ast.AST] = []
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            targets.extend(node.targets)
+        elif isinstance(
+            node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr, ast.For, ast.AsyncFor)
+        ):
+            targets.append(node.target)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            targets.extend(
+                item.optional_vars for item in node.items if item.optional_vars
+            )
+    return [
+        sub.id
+        for target in targets
+        for sub in ast.walk(target)
+        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store)
+    ]
+
+
+def return_values(nodes: List[ast.AST]) -> List[str]:
+    """Source text of every `return` in `nodes`; a bare return reads 'None'."""
+    return [
+        _unparse(node.value) if node.value is not None else "None"
+        for node in nodes
+        if isinstance(node, ast.Return)
+    ]
+
+
+class Scope(NamedTuple):
+    """Where a definition sits, which fixes its qualified name.
+
+    Shared by CodeVisitor and the control-flow builder so both name a
+    definition the same way: `func`, `outer.inner`, `Class`, `Class.method`,
+    `Class.method.helper`.
+    """
+
+    owner: str = ""  # innermost enclosing class; '' inside any function body
+    function: str = ""  # qualified name of the innermost enclosing function
+
+    def qualify(self, name: str, is_class: bool = False) -> str:
+        """Qualified name of a definition called `name` made in this scope."""
+        if self.owner:
+            return f"{self.owner}.{name}"
+        if self.function and not is_class:
+            return f"{self.function}.{name}"
+        return name
+
+    def in_function(self, qualname: str) -> "Scope":
+        """Scope of a function body: its defs are helpers, not methods."""
+        return Scope(function=qualname)
+
+    def in_class(self, qualname: str) -> "Scope":
+        """Scope of a class body: its defs are methods of `qualname`."""
+        return Scope(owner=qualname)
+
+
+def build_control_flow(nodes: List[ast.AST], scope: Scope = Scope()) -> List[dict]:
     """Convert a list of AST statements into control-flow IR nodes."""
-    class_stack = list(class_stack or [])
     structure = []
     for index, node in enumerate(nodes):
         if index == 0 and _is_docstring(node):
             continue  # documented elsewhere; only noise on a diagram
-        structure.append(_build_node(node, class_stack))
+        structure.append(_build_node(node, scope))
     return structure
 
 
-def _build_node(node: ast.AST, class_stack: List[str]) -> dict:
+def _build_node(node: ast.AST, scope: Scope) -> dict:
     """Convert one AST statement into an IR node."""
     if isinstance(node, (ast.Import, ast.ImportFrom)):
         return {"kind": "import", "text": _unparse(node)}
 
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        owner = _owner(class_stack)
-        name = node.name
+        qualname = scope.qualify(node.name)
         return {
             "kind": "def",
-            "name": name,
-            "qualname": f"{owner}.{name}" if owner else name,
+            "name": node.name,
+            "qualname": qualname,
             "signature": _unparse(node.args),
-            "args": [arg.arg for arg in node.args.args],
-            "returns": [
-                _unparse(sub.value) if sub.value is not None else "None"
-                for sub in own_nodes(node)
-                if isinstance(sub, ast.Return)
-            ],
+            "args": argument_names(node.args),
+            "returns": return_values(own_nodes(node)),
             "is_async": isinstance(node, ast.AsyncFunctionDef),
-            "is_method": bool(owner),
-            "owner": owner,
+            "is_method": bool(scope.owner),
             "decorators": [_unparse(dec) for dec in node.decorator_list],
-            # Push "" so a def nested in a def is not mistaken for a method.
-            "body": build_control_flow(node.body, class_stack + [""]),
+            "body": build_control_flow(node.body, scope.in_function(qualname)),
         }
 
     if isinstance(node, ast.ClassDef):
-        owner = _owner(class_stack)
-        qualname = f"{owner}.{node.name}" if owner else node.name
+        qualname = scope.qualify(node.name, is_class=True)
         return {
             "kind": "class",
             "name": node.name,
             "qualname": qualname,
             "bases": [_unparse(base) for base in node.bases],
             "decorators": [_unparse(dec) for dec in node.decorator_list],
-            "body": build_control_flow(node.body, class_stack + [qualname]),
+            "body": build_control_flow(node.body, scope.in_class(qualname)),
         }
 
     if isinstance(node, ast.If):
@@ -1434,7 +1466,7 @@ def _build_node(node: ast.AST, class_stack: List[str]) -> dict:
                 "type": "if",
                 "label": _unparse(node.test),
                 "calls": call_tuples(node.test),
-                "body": build_control_flow(node.body, class_stack),
+                "body": build_control_flow(node.body, scope),
             }
         ]
         orelse = node.orelse
@@ -1446,7 +1478,7 @@ def _build_node(node: ast.AST, class_stack: List[str]) -> dict:
                     "type": "elif",
                     "label": _unparse(orelse[0].test),
                     "calls": call_tuples(orelse[0].test),
-                    "body": build_control_flow(orelse[0].body, class_stack),
+                    "body": build_control_flow(orelse[0].body, scope),
                 }
             )
             orelse = orelse[0].orelse
@@ -1456,7 +1488,7 @@ def _build_node(node: ast.AST, class_stack: List[str]) -> dict:
                     "type": "else",
                     "label": "",
                     "calls": [],
-                    "body": build_control_flow(orelse, class_stack),
+                    "body": build_control_flow(orelse, scope),
                 }
             )
         return {"kind": "if", "branches": branches}
@@ -1468,8 +1500,8 @@ def _build_node(node: ast.AST, class_stack: List[str]) -> dict:
             "loop": "for",
             "label": f"{prefix} {_unparse(node.target)} in {_unparse(node.iter)}",
             "calls": call_tuples(node.iter),
-            "body": build_control_flow(node.body, class_stack),
-            "orelse": build_control_flow(node.orelse, class_stack),
+            "body": build_control_flow(node.body, scope),
+            "orelse": build_control_flow(node.orelse, scope),
         }
 
     if isinstance(node, ast.While):
@@ -1478,8 +1510,8 @@ def _build_node(node: ast.AST, class_stack: List[str]) -> dict:
             "loop": "while",
             "label": f"while {_unparse(node.test)}",
             "calls": call_tuples(node.test),
-            "body": build_control_flow(node.body, class_stack),
-            "orelse": build_control_flow(node.orelse, class_stack),
+            "body": build_control_flow(node.body, scope),
+            "orelse": build_control_flow(node.orelse, scope),
         }
 
     if isinstance(node, (ast.With, ast.AsyncWith)):
@@ -1488,7 +1520,7 @@ def _build_node(node: ast.AST, class_stack: List[str]) -> dict:
             "kind": "with",
             "label": f"{prefix} {', '.join(_unparse(item) for item in node.items)}",
             "calls": [call for item in node.items for call in call_tuples(item)],
-            "body": build_control_flow(node.body, class_stack),
+            "body": build_control_flow(node.body, scope),
         }
 
     if isinstance(node, _TRY_NODES):
@@ -1502,14 +1534,14 @@ def _build_node(node: ast.AST, class_stack: List[str]) -> dict:
             if handler.name:
                 label += f" as {handler.name}"
             handlers.append(
-                {"label": label, "body": build_control_flow(handler.body, class_stack)}
+                {"label": label, "body": build_control_flow(handler.body, scope)}
             )
         return {
             "kind": "try",
-            "body": build_control_flow(node.body, class_stack),
+            "body": build_control_flow(node.body, scope),
             "handlers": handlers,
-            "orelse": build_control_flow(node.orelse, class_stack),
-            "finalbody": build_control_flow(node.finalbody, class_stack),
+            "orelse": build_control_flow(node.orelse, scope),
+            "finalbody": build_control_flow(node.finalbody, scope),
         }
 
     match_node = getattr(ast, "Match", None)
@@ -1518,7 +1550,7 @@ def _build_node(node: ast.AST, class_stack: List[str]) -> dict:
             {
                 "label": _unparse(case.pattern),
                 "guard": _unparse(case.guard) if case.guard is not None else "",
-                "body": build_control_flow(case.body, class_stack),
+                "body": build_control_flow(case.body, scope),
             }
             for case in node.cases
         ]
@@ -1551,29 +1583,6 @@ def ir_children(node: dict) -> List[dict]:
         for item in node.get(group) or []:
             children.extend(item.get("body") or [])
     return children
-
-
-def collect_symbols(structure: List[dict]) -> Dict[str, Set[str]]:
-    """Collect names defined in this file so calls can be classified as internal."""
-    symbols: Dict[str, Set[str]] = {
-        "functions": set(),
-        "classes": set(),
-        "methods": set(),
-    }
-
-    def walk(nodes: List[dict]) -> None:
-        """Record any definitions in `nodes`, then recurse into their bodies."""
-        for node in nodes:
-            kind = node.get("kind")
-            if kind == "def":
-                key = "methods" if node.get("is_method") else "functions"
-                symbols[key].add(node.get("qualname", ""))
-            elif kind == "class":
-                symbols["classes"].add(node.get("qualname", ""))
-            walk(ir_children(node))
-
-    walk(structure)
-    return symbols
 
 
 # ============================================================
@@ -1692,17 +1701,13 @@ class PlantUMLRenderer:
       todo11  signatures, arguments and return values are shown on the diagram
     """
 
-    def __init__(
-        self, symbols: Optional[Dict[str, Set[str]]] = None, title: str = ""
-    ) -> None:
-        symbols = symbols or {}
-        self.functions = set(symbols.get("functions", ()))
-        self.classes = set(symbols.get("classes", ()))
-        self.methods = set(symbols.get("methods", ()))
+    def __init__(self, resolver: CallResolver, title: str = "") -> None:
+        self.resolver = resolver
         self.title = title
         self.lines: List[str] = []
         self.depth = 0
-        self.owner_stack: List[str] = []
+        # Qualified names of the definitions being rendered, innermost last.
+        self.scope_stack: List[str] = []
 
     # --- text helpers ---
 
@@ -1761,36 +1766,20 @@ class PlantUMLRenderer:
 
     # --- call annotation (todo5, todo6, todo11) ---
 
-    def _classify_call(self, target: str) -> Tuple[Optional[str], str]:
-        """Resolve a call target to (kind, qualified name), or (None, '') if external."""
-        owner = next((name for name in reversed(self.owner_stack) if name), "")
-        if target.startswith("self.") and owner:
-            qualified = f"{owner}.{target[len('self.') :]}"
-            if qualified in self.methods:
-                return "method_call", qualified
-        if target in self.classes:
-            return "new", target
-        if target in self.functions:
-            return "call", target
-        if target in self.methods:
-            return "method_call", target
-        if owner and f"{owner}.{target}" in self.methods:
-            return "method_call", f"{owner}.{target}"
-        return None, ""
-
     def _render_calls(self, calls: List[Tuple[str, List[str]]]) -> None:
         """Draw an arrow to each distinct internal callee of a statement."""
+        caller = self.scope_stack[-1] if self.scope_stack else ""
         seen: Set[str] = set()
         for target, args in calls or []:
-            kind, resolved = self._classify_call(target)
-            if kind is None or resolved in seen:
+            kind, resolved = self.resolver.resolve(caller, target)
+            if kind == "external" or resolved in seen:
                 continue
             seen.add(resolved)
-            arrow, verb = PUML_ARROW[kind]
+            arrow, verb, color = PUML_CALL[kind]
             shown = self._short(", ".join(args))
-            prefix = "new " if kind == "new" else ""
+            prefix = "new " if kind == "class" else ""
             self.emit(f"{arrow} {verb};")
-            self._activity(f"{prefix}<b>{resolved}</b>({shown})", PUML_COLOR[kind])
+            self._activity(f"{prefix}<b>{resolved}</b>({shown})", color)
 
     # --- element rendering ---
 
@@ -1905,9 +1894,9 @@ class PlantUMLRenderer:
         self._open_partition(f"{kind} {qualname}({signature})", PUML_COLOR[kind])
         self._activity(f"<b>{keyword}</b> {self._short(qualname)}", PUML_COLOR[kind])
         self._emit_signature_note(node)
-        self.owner_stack.append(node.get("owner", ""))
+        self.scope_stack.append(qualname)
         self._render_body_or_pass(node.get("body", []))
-        self.owner_stack.pop()
+        self.scope_stack.pop()
         self._close_partition()
 
     def _render_class(self, node: dict) -> None:
@@ -1920,9 +1909,9 @@ class PlantUMLRenderer:
             self.emit("note right")
             self.emit(f"  <b>inherits</b>: {self._short(bases)}")
             self.emit("end note")
-        self.owner_stack.append(qualname)
+        self.scope_stack.append(qualname)
         self._render_body_or_pass(node.get("body", []))
-        self.owner_stack.pop()
+        self.scope_stack.pop()
         self._close_partition()
 
     # --- shared fragments ---
@@ -1957,7 +1946,7 @@ class PlantUMLRenderer:
 
     def render_document(self, structure: List[dict]) -> str:
         """Render a complete @startuml..@enduml activity diagram."""
-        self.lines, self.depth, self.owner_stack = [], 0, []
+        self.lines, self.depth, self.scope_stack = [], 0, []
         self.emit("@startuml")
         if self.title:
             self.emit(f"title {self._escape(self.title)}")
@@ -2142,21 +2131,12 @@ def summarize_control_flow(structure: List[dict]) -> List[dict]:
     return summary
 
 
-def get_plantuml(
-    control_flow_structure: List[dict],
-    symbols: Optional[Dict[str, Set[str]]] = None,
-    title: str = "",
-) -> str:
-    """Render a control-flow IR as a complete PlantUML activity diagram."""
-    return PlantUMLRenderer(symbols, title).render_document(control_flow_structure)
-
-
 def get_code_graph(
-    file_summary: dict, file_ast: ast.AST, title: str = ""
+    file_summary: dict, file_ast: ast.AST, resolver: CallResolver, title: str = ""
 ) -> Tuple[dict, List[dict], str, str]:
     """Build entire_code_graph, control_flow_structure, and both PlantUML sources."""
     try:
-        entire_code_graph = code_graph(file_summary)
+        entire_code_graph = code_graph(file_summary, resolver)
     except Exception as e:
         logging.warning(f"Failed building code graph for {title}: {e}")
         entire_code_graph = {"nodes": [], "edges": []}
@@ -2165,16 +2145,15 @@ def get_code_graph(
         structure = reorganize_control_flow(
             entire_code_graph, build_control_flow(file_ast.body)
         )
-        symbols = collect_symbols(structure)
-        plant_uml = get_plantuml(structure, symbols, title)
-        plant_uml_summary = get_plantuml(
-            summarize_control_flow(structure), symbols, f"{title} (summary)"
-        )
+        plant_uml = PlantUMLRenderer(resolver, title).render_document(structure)
+        plant_uml_summary = PlantUMLRenderer(
+            resolver, f"{title} (summary)"
+        ).render_document(summarize_control_flow(structure))
     except Exception as e:
         # A diagram failure must not cost the caller its code graph.
         logging.warning(f"Failed building control flow for {title}: {e}")
         structure = [{"kind": "stmt", "text": f"control flow unavailable: {e}"}]
-        plant_uml = get_plantuml(structure, {}, title)
+        plant_uml = PlantUMLRenderer(resolver, title).render_document(structure)
         plant_uml_summary = plant_uml
 
     return entire_code_graph, structure, plant_uml, plant_uml_summary
@@ -2223,74 +2202,54 @@ class CodeVisitor(ast.NodeVisitor):
         self.functions: Dict[str, Dict] = {}
         self.classes: Dict[str, Dict] = {}
         self.file_info: Dict[str, Union[str, list]] = {}
-        # A stack, so a class nested in a class does not blank out the outer
-        # one and re-file the rest of its methods as module-level functions.
-        self.class_stack: List[str] = []
-        self.function_depth = 0
-        # Enclosing definitions, so a helper nested in `f` is keyed `f.helper`.
-        # Keyed by bare name, this file's three `walk` helpers overwrote each
-        # other: one survived, with another's inputs, as a single graph node.
-        self.scope_stack: List[str] = []
+        self.scope = Scope()
         self.constants: List[str] = []
 
-    @property
-    def current_class(self) -> Optional[str]:
-        """Innermost enclosing class, or None at module/function scope."""
-        return self.class_stack[-1] if self.class_stack else None
+    def _visit_inside(self, node: ast.AST, scope: "Scope") -> None:
+        """Visit the children of `node` with `scope` in effect."""
+        outer, self.scope = self.scope, scope
+        self.generic_visit(node)
+        self.scope = outer
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        """Record a function, or a method when inside a class."""
-        node_type = "method" if self.current_class else "function"
-        details = self.extract_details(node, node_type)
-        if self.current_class:
-            self.classes[self.current_class][f"class_method_{node.name}"] = details
-            qualname = f"{self.current_class}.{node.name}"
+        """Record a function, or a method when directly inside a class."""
+        owner = self.scope.owner
+        qualname = self.scope.qualify(node.name)
+        details = self.extract_details(node, "method" if owner else "function")
+        if owner:
+            self.classes[owner][f"{METHOD_KEY}{node.name}"] = details
         else:
-            qualname = ".".join(self.scope_stack + [node.name])
             details["function_name"] = qualname
             self.functions[qualname] = details
-        # Inside a function body, defs are functions and assignments are locals.
-        self.class_stack.append("")
-        self.scope_stack.append(qualname)
-        self.function_depth += 1
-        self.generic_visit(node)
-        self.function_depth -= 1
-        self.scope_stack.pop()
-        self.class_stack.pop()
+        self._visit_inside(node, self.scope.in_function(qualname))
 
-    # async def is a separate AST node; without this it was invisible to the
-    # whole pipeline - absent from file_functions, the call graph and the diagram.
-    visit_AsyncFunctionDef = visit_FunctionDef
+    visit_AsyncFunctionDef = visit_FunctionDef  # a separate AST node type
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        """Record a class and push it so its methods qualify correctly."""
-        owner = self.current_class
-        qualname = f"{owner}.{node.name}" if owner else node.name
+        """Record a class; its methods then qualify against it."""
+        qualname = self.scope.qualify(node.name, is_class=True)
         self.classes[qualname] = self.extract_details(node, "class")
-        self.class_stack.append(qualname)
-        # Classes are keyed by their own qualname, so helpers nested in their
-        # methods root at the class (`C.m.helper`), not at an enclosing function.
-        saved_scope, self.scope_stack = self.scope_stack, []
-        self.generic_visit(node)
-        self.scope_stack = saved_scope
-        self.class_stack.pop()
+        self._visit_inside(node, self.scope.in_class(qualname))
 
-    def visit_Assign(self, node: ast.Assign) -> None:
-        """Record module-level bindings as file constants."""
-        # Only module-level bindings are file constants; this used to collect
-        # every local variable in the file as well.
-        if not self.function_depth and not self.current_class:
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    value = node.value
-                    value_repr = (
-                        f"'{value.value}'"
-                        if isinstance(value, ast.Constant)
-                        and isinstance(value.value, str)
-                        else _unparse(value)
-                    )
-                    self.constants.append(f"{target.id}={value_repr}")
+    def visit_Assign(self, node: Union[ast.Assign, ast.AnnAssign]) -> None:
+        """Record module-level `NAME = value` bindings as file constants."""
+        # Only module-level bindings are file constants, not locals.
+        value = node.value
+        if self.scope == Scope() and value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            value_repr = (
+                f"'{value.value}'"
+                if isinstance(value, ast.Constant) and isinstance(value.value, str)
+                else _unparse(value)
+            )
+            self.constants.extend(
+                f"{target.id}={value_repr}"
+                for target in targets
+                if isinstance(target, ast.Name)
+            )
         self.generic_visit(node)
+
+    visit_AnnAssign = visit_Assign  # `X: int = 1` is a constant too
 
     # --- detail extraction (split into helpers for readability) ---
 
@@ -2298,21 +2257,9 @@ class CodeVisitor(ast.NodeVisitor):
         self, node: ast.AST, node_type: str, node_walk: List[ast.AST], call_data: dict
     ) -> dict:
         """Extract fields common to functions, methods, and classes."""
-        node_inputs = (
-            [arg.arg for arg in node.args.args]
-            if node_type in ("function", "method")
-            else None
-        )
-        node_variables = [
-            ast.unparse(target)
-            for subnode in node_walk
-            if isinstance(subnode, ast.Assign)
-            for target in subnode.targets
-            if isinstance(target, ast.Name)
-        ]
-        # Always deduped and sorted; gating this on node_inputs left zero-arg
-        # functions with duplicates in source order.
-        node_variables = sorted(set((node_inputs or []) + node_variables))
+        is_callable = node_type in ("function", "method")
+        node_inputs = argument_names(node.args) if is_callable else None
+        node_variables = sorted(set((node_inputs or []) + bound_names(node_walk)))
 
         return {
             f"{node_type}_name": node.name,
@@ -2323,15 +2270,17 @@ class CodeVisitor(ast.NodeVisitor):
             f"{node_type}_docstring": ast.get_docstring(node),
             f"{node_type}_inputs": node_inputs,
             f"{node_type}_defaults": (
-                [ast.unparse(d) for d in node.args.defaults]
-                if node_type in ("function", "method")
+                [
+                    ast.unparse(default)
+                    # kw_defaults holds None for a keyword-only parameter
+                    # that has no default.
+                    for default in node.args.defaults + node.args.kw_defaults
+                    if default is not None
+                ]
+                if is_callable
                 else None
             ),
-            f"{node_type}_returns": [
-                ast.unparse(subnode.value) if subnode.value is not None else "None"
-                for subnode in node_walk
-                if isinstance(subnode, ast.Return)
-            ],
+            f"{node_type}_returns": return_values(node_walk),
             f"{node_type}_calls": list(call_data.keys()),
             f"{node_type}_call_inputs": call_data,
             f"{node_type}_variables": node_variables,
@@ -2356,21 +2305,10 @@ class CodeVisitor(ast.NodeVisitor):
     def _class_fields(self, node: ast.ClassDef) -> dict:
         """Extract class-specific fields: attributes, methods, inheritance, static methods."""
         return {
-            "class_attributes": [
-                target.attr
-                for subnode in node.body
-                if isinstance(subnode, ast.Assign)
-                for target in subnode.targets
-                if isinstance(target, ast.Attribute)
-            ]
-            + [
-                # Annotated class-level names - dataclass and pydantic fields -
-                # are attributes too; they were only ever listed as annotations.
-                subnode.target.id
-                for subnode in node.body
-                if isinstance(subnode, ast.AnnAssign)
-                and isinstance(subnode.target, ast.Name)
-            ],
+            # Names bound directly in the class body, plain or annotated
+            # (dataclass and pydantic fields). `self.x` attributes are added
+            # by _collect_method_attributes as each method is visited.
+            "class_attributes": bound_names(node.body),
             "class_methods": [
                 subnode.name
                 for subnode in node.body
@@ -2401,9 +2339,7 @@ class CodeVisitor(ast.NodeVisitor):
             and isinstance(target.value, ast.Name)
             and target.value.id == "self"
         ]
-        self.classes[self.current_class].setdefault("class_attributes", []).extend(
-            attributes
-        )
+        self.classes[self.scope.owner]["class_attributes"].extend(attributes)
 
     def extract_details(self, node: ast.AST, node_type: str) -> dict:
         """Extract all details about a function/method/class node."""
@@ -2414,7 +2350,7 @@ class CodeVisitor(ast.NodeVisitor):
 
         details = self._base_fields(node, node_type, node_walk, call_data)
 
-        if node_type == "method" and self.current_class:
+        if node_type == "method":
             self._collect_method_attributes(node_walk)
         elif node_type == "class":
             details.update(self._class_fields(node))
@@ -2454,14 +2390,13 @@ class CodeVisitor(ast.NodeVisitor):
             {
                 class_name: {
                     "method_defs": {
-                        method_name[len("class_method_") :]: {
+                        method_name: {
                             "inputs": details["method_inputs"],
                             "calls": details["method_calls"],
                             "call_inputs": details["method_call_inputs"],
                             "returns": details["method_returns"],
                         }
-                        for method_name, details in class_details.items()
-                        if method_name.startswith("class_method_")
+                        for method_name, details in methods_of(class_details)
                     }
                 }
             }
@@ -2517,7 +2452,12 @@ def get_python_file_details(file_path: str) -> Optional[Dict[str, Union[Dict, st
     file_summary = file_details["file_info"]["file_summary"]
     file_ast = file_details["file_info"]["file_ast"]
     entire_code_graph, control_flow_structure, plant_uml, plant_uml_summary = (
-        get_code_graph(file_summary, file_ast, title=Path(file_path).name)
+        get_code_graph(
+            file_summary,
+            file_ast,
+            CallResolver(visitor.functions, visitor.classes),
+            title=Path(file_path).name,
+        )
     )
     file_details["file_info"]["entire_code_graph"] = entire_code_graph
     file_details["file_info"]["control_flow_structure"] = control_flow_structure
