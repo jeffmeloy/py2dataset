@@ -376,7 +376,7 @@ partition #D0EBFF "function get_code_graph(file_summary: dict, file_ast: ast.AST
         :<b>reorganize_control_flow</b>(entire_code_graph, build_control_flow(file_ast.body)); <<#DBE4FF>>
         -[#1971C2]-> calls;
         :<b>build_control_flow</b>(file_ast.body); <<#DBE4FF>>
-        :logic_flow = build_logic_flow(structure, resolver);
+        :logic_flow = build_logic_flow(structure, resolver, externals=True);
         -[#1971C2]-> calls;
         :<b>build_logic_flow</b>(structure, resolver); <<#DBE4FF>>
         :summary_flow = build_logic_flow(structure, resolver, FLOW_DEPTH);
@@ -734,7 +734,7 @@ partition #D0EBFF "function _build_node(node: ast.AST, scope: Scope)" {
 partition #D0EBFF "function build_logic_flow(structure: List[dict], resolver: CallResolver, max_..." {
     :<b>def</b> build_logic_flow; <<#D0EBFF>>
     note right
-      <b>args</b>: structure, resolver, max_depth
+      <b>args</b>: structure, resolver, max_depth, externals
       <b>returns</b>: [{'title': 'Entry point', 'flow': entry}], sections
     end note
     :definitions: Dict[str, dict] = {};
@@ -779,7 +779,10 @@ partition #D0EBFF "function build_logic_flow(structure: List[dict], resolver: Ca
         :nodes: List[dict] = [];
         while (for (target, args) in calls) is (each)
             :kind, name = resolver.resolve(caller, target);
-            if (kind == 'external' or any((node['name'] == name for node in nodes))) then (yes)
+            if (any((node['name'] == name for node in nodes))) then (yes)
+                :continue;
+            endif
+            if (kind == 'external' and (not externals)) then (yes)
                 :continue;
             endif
             :owner = f'{name}.~__init~__' if kind == 'class' else name;
@@ -861,12 +864,27 @@ partition #D0EBFF "function build_logic_flow(structure: List[dict], resolver: Ca
         endwhile (done)
         :<b>return</b> flow; <<#B2F2BB>>
     }
+    partition #D0EBFF "function build_logic_flow.reaches_this_file(flow: List[dict])" {
+        :<b>def</b> build_logic_flow.reaches_this_file; <<#D0EBFF>>
+        note right
+          <b>args</b>: flow
+          <b>returns</b>: any((node.get('kind') == 'call' and node['callee'] != 'external' or reaches_t...
+        end note
+        -[#1971C2]-> calls;
+        :<b>build_logic_flow.reaches_this_file</b>(ir_children(node)); <<#DBE4FF>>
+        -[#1971C2]-> calls;
+        :<b>ir_children</b>(node); <<#DBE4FF>>
+        :<b>return</b> any((node.get('kind') == 'call' and node['callee'] != 'external' or\nreaches_this_file(ir_children(node)) for node in flow)); <<#B2F2BB>>
+    }
     :entry = prune(structure, '', 0);
     -[#1971C2]-> calls;
     :<b>build_logic_flow.prune</b>(structure, '', 0); <<#DBE4FF>>
-    if (entry) then (yes)
+    -[#1971C2]-> calls;
+    :<b>build_logic_flow.reaches_this_file</b>(entry); <<#DBE4FF>>
+    if (reaches_this_file(entry)) then (yes)
         :<b>return</b> [{'title': 'Entry point', 'flow': entry}]; <<#B2F2BB>>
     endif
+    :expanded.clear();
     partition #D0EBFF "function build_logic_flow.all_calls(nodes: List[dict])" {
         :<b>def</b> build_logic_flow.all_calls; <<#D0EBFF>>
         note right
