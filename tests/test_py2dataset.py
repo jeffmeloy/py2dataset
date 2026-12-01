@@ -430,3 +430,39 @@ def test_diagram_labels_escape_creole_markup():
     assert escape("a // b // c") == "a ~// b ~// c"
     assert escape("__init__") == "~__init~__"
     assert escape("~flags") == "~flags"
+
+
+def test_full_logic_flow_keeps_external_calls_but_the_summary_does_not(tmp_path):
+    source = tmp_path / "ext.py"
+    source.write_text(
+        "import logging\nlogging.basicConfig()\n\n"
+        "def helper(x):\n    if x:\n        print(x)\n    return len(x)\n\n"
+        "def main():\n    return helper('a')\n\n"
+        "if __name__ == '__main__':\n    main()\n",
+        encoding="utf-8",
+    )
+    info = p.get_python_file_details(str(source))["file_info"]
+    (section,) = info["logic_flow"]
+    assert section["title"] == "Entry point"
+
+    def calls(nodes):
+        for node in nodes:
+            if node["kind"] == "call":
+                yield node["name"], node["callee"]
+            yield from calls(p.ir_children(node))
+
+    found = dict(calls(section["flow"]))
+    assert found["helper"] == "function" and found["print"] == "external"
+    assert found["logging.basicConfig"] == "external"
+    assert "print" not in info["plant_uml_summary"]
+
+
+def test_module_level_external_calls_do_not_make_an_entry_point(tmp_path):
+    source = tmp_path / "lib2.py"
+    source.write_text(
+        "import logging\nlogging.basicConfig()\n\n"
+        "def low(x):\n    return x\n\ndef api(x):\n    return low(x)\n",
+        encoding="utf-8",
+    )
+    flow = p.get_python_file_details(str(source))["file_info"]["logic_flow"]
+    assert [section["title"] for section in flow] == ["api"]

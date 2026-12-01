@@ -10,7 +10,7 @@ The datasets can be used to understand a codebase or to train language models. T
 - Search by name, and show or hide external library and builtin calls.
 - Click a definition to see what it calls, what calls it, its inputs, returns, docstring and source.
 - Narrow the view to a selection and its neighbours; drag to pan, scroll to zoom.
-- Switch to **Logic flow** for a collapsible outline of what the file does: where execution starts, the branches and loops that lead to a call into the file's own code, and each call followed into its function.
+- Switch to **Logic flow** for a collapsible outline of what the file does: where execution starts, the branches and loops that lead to a call into the file's own code, and each call followed into its function. **Expand** and **Collapse** move one level of call depth per press; the last level also shows the external library and builtin calls inside each function.
 - Switch to **Details** to browse everything `details.yaml` records: each function, class and method with its inputs, defaults, returns, variables, attributes, docstring and source, plus the model-written purpose for each and the model's documentation of the whole file when a model was used.
 - Switch to **Diagram** to view the rendered activity diagrams inside the page: the detailed SVG and the summary PNG, with zoom. They load from beside the page, so they appear once `render_puml.py` or `--render` has run.
 

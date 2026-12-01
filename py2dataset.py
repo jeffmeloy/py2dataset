@@ -1791,8 +1791,9 @@ def detailed_sections(
 # file's own code, and follows each such call into the function it reaches.
 #
 # It is an IR of its own, built from the control-flow IR:
-#   call  {callee: function|method|class, name, args, body}   body is the
-#         callee's own flow when it is expanded here, else []
+#   call  {callee: function|method|class|external, name, args, body}   body
+#         is the callee's own flow when it is expanded here, else []. External
+#         calls appear only in the full flow, never in the summary diagram.
 #   if / loop / try / match   as in the control-flow IR, bodies pruned
 
 # How many calls deep the summary *diagram* follows before it stops expanding,
@@ -1803,11 +1804,16 @@ FLOW_DEPTH = 4
 
 
 def build_logic_flow(
-    structure: List[dict], resolver: CallResolver, max_depth: Optional[int] = None
+    structure: List[dict],
+    resolver: CallResolver,
+    max_depth: Optional[int] = None,
+    externals: bool = False,
 ) -> List[dict]:
     """Build the logic flow of a file as a list of {title, flow} sections.
 
     `max_depth` limits how many calls deep it follows; None means no limit.
+    `externals` also keeps library and builtin calls, as leaves, along with
+    the branches and loops that lead only to them.
 
     A script has one section, its entry point (the module-level code). A file
     with no module-level calls - most library modules - gets one section per
@@ -1836,7 +1842,9 @@ def build_logic_flow(
         nodes: List[dict] = []
         for target, args in calls:
             kind, name = resolver.resolve(caller, target)
-            if kind == "external" or any(node["name"] == name for node in nodes):
+            if any(node["name"] == name for node in nodes):
+                continue
+            if kind == "external" and not externals:
                 continue
             # Instantiating a class runs its __init__.
             owner = f"{name}.__init__" if kind == "class" else name
@@ -1906,9 +1914,21 @@ def build_logic_flow(
                 flow += prune(ir_children(node), caller, depth)
         return flow
 
+    def reaches_this_file(flow: List[dict]) -> bool:
+        """True if the flow contains a call into the file's own code."""
+        return any(
+            node.get("kind") == "call"
+            and node["callee"] != "external"
+            or reaches_this_file(ir_children(node))
+            for node in flow
+        )
+
+    # Module-level code is the entry point only if it calls into the file;
+    # logging setup and the like do not make a library module a script.
     entry = prune(structure, "", 0)
-    if entry:
+    if reaches_this_file(entry):
         return [{"title": "Entry point", "flow": entry}]
+    expanded.clear()
 
     def all_calls(nodes: List[dict]) -> List[Tuple[str, List[str]]]:
         calls: List[Tuple[str, List[str]]] = []
@@ -1948,7 +1968,7 @@ def get_code_graph(
         structure = reorganize_control_flow(
             entire_code_graph, build_control_flow(file_ast.body)
         )
-        logic_flow = build_logic_flow(structure, resolver)
+        logic_flow = build_logic_flow(structure, resolver, externals=True)
         summary_flow = build_logic_flow(structure, resolver, FLOW_DEPTH)
         plant_uml = PlantUMLRenderer(resolver, f"{title} (detailed)").render_document(
             detailed_sections(structure)

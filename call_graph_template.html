@@ -97,6 +97,8 @@ aside .purpose { white-space: pre-wrap; border-left: 3px solid var(--callers); p
 .callbtn.function { background: var(--function); }
 .callbtn.method { background: var(--method); }
 .callbtn.class { background: var(--class); }
+.callbtn.external { background: var(--external); border-style: dashed; }
+#flow:not(.externals) .ext { display: none; }
 .callbtn.match { border-color: var(--match); box-shadow: 0 0 0 1.5px var(--match); }
 .callbtn.selected { border-color: var(--fg); box-shadow: 0 0 0 1.5px var(--fg); }
 
@@ -129,8 +131,9 @@ aside .purpose { white-space: pre-wrap; border-left: 3px solid var(--callers); p
   <label class="graph-only"><input id="external" type="checkbox"> External calls</label>
   <label class="graph-only"><input id="isolate" type="checkbox"> Only the selection and its neighbours</label>
   <button id="fit" class="graph-only" type="button">Fit to window</button>
-  <button id="expand" class="flow-only" type="button">Expand all</button>
-  <button id="collapse" class="flow-only" type="button">Collapse all</button>
+  <button id="collapse" class="flow-only" type="button">Collapse</button>
+  <button id="expand" class="flow-only" type="button">Expand</button>
+  <span id="level" class="flow-only muted"></span>
   <div class="tabs diagram-only">
     <button id="diagram-detailed" type="button" aria-pressed="true">Detailed</button>
     <button id="diagram-summary" type="button" aria-pressed="false">Summary</button>
@@ -323,14 +326,30 @@ function select(id, centre = false) {
 // a call into this file, and each such call followed into its function ---
 const flowView = document.getElementById("flow");
 
+// True if a flow node is, or leads to, a call into this file's own code.
+function reachesFile(node) {
+  if (node.kind === "call" && node.callee !== "external") return true;
+  const bodies = [node.body, node.orelse, node.finalbody,
+    ...(node.branches || []).map(b => b.body), ...(node.handlers || []).map(h => h.body),
+    ...(node.cases || []).map(c => c.body)];
+  return bodies.some(body => (body || []).some(reachesFile));
+}
+
 function flowBlock(nodes, depth) {
   const block = html("div", undefined, "block");
-  nodes.forEach(node => block.append(flowNode(node, depth)));
+  for (const node of nodes) {
+    const step = flowNode(node, depth);
+    if (!reachesFile(node)) step.classList.add("ext");  // shown at the last level
+    block.append(step);
+  }
   return block;
 }
 
-function flowLabel(keyword, text, nodes, depth) {
+// `optional` marks a part that is hidden, like an external call, while
+// nothing in it leads into this file: an except or else that only logs.
+function flowLabel(keyword, text, nodes, depth, optional = false) {
   const step = html("div", undefined, "step");
+  if (optional && !(nodes || []).some(reachesFile)) step.classList.add("ext");
   const head = html("div");
   head.append(html("span", keyword, "kw"), " ", text || "");
   step.append(head);
@@ -351,7 +370,8 @@ function flowNode(node, depth) {
       return step;
     }
     const details = html("details", undefined, "step");
-    details.open = depth < 3;
+    details.dataset.depth = depth;
+    flowLevels.deepest = Math.max(flowLevels.deepest, depth + 1);
     const summary = html("summary");
     summary.append(...head);
     details.append(summary, flowBlock(node.body, depth + 1));
@@ -359,21 +379,40 @@ function flowNode(node, depth) {
   }
   const step = html("div", undefined, "step");
   if (node.kind === "if") {
-    node.branches.forEach(branch => step.append(flowLabel(branch.type, branch.label, branch.body, depth)));
+    node.branches.forEach((branch, index) => step.append(flowLabel(branch.type, branch.label, branch.body, depth, index > 0)));
   } else if (node.kind === "loop") {
     const [keyword, ...rest] = node.label.split(" ");
     step.append(flowLabel(keyword, rest.join(" "), node.body, depth));
-    if (node.orelse.length) step.append(flowLabel("else", "", node.orelse, depth));
+    if (node.orelse.length) step.append(flowLabel("else", "", node.orelse, depth, true));
   } else if (node.kind === "try") {
     step.append(flowLabel("try", "", node.body, depth));
-    node.handlers.forEach(handler => step.append(flowLabel(handler.label, "", handler.body, depth)));
-    if (node.orelse.length) step.append(flowLabel("else", "", node.orelse, depth));
-    if (node.finalbody.length) step.append(flowLabel("finally", "", node.finalbody, depth));
+    node.handlers.forEach(handler => step.append(flowLabel(handler.label, "", handler.body, depth, true)));
+    if (node.orelse.length) step.append(flowLabel("else", "", node.orelse, depth, true));
+    if (node.finalbody.length) step.append(flowLabel("finally", "", node.finalbody, depth, true));
   } else if (node.kind === "match") {
     step.append(flowLabel(node.label, "", [], depth));
     node.cases.forEach(item => step.append(flowLabel("case", item.guard ? `${item.label} if ${item.guard}` : item.label, item.body, depth)));
   }
   return step;
+}
+
+// Expand and Collapse move one level at a time. Levels 1..deepest open the
+// functions that many calls deep; one further level shows the external
+// (library and builtin) calls inside them.
+const flowLevels = { level: 0, deepest: 0 };
+
+function setFlowLevel(level) {
+  const last = flowLevels.deepest + 1;
+  flowLevels.level = Math.min(last, Math.max(0, level));
+  flowView.querySelectorAll("details").forEach(details => {
+    details.open = Number(details.dataset.depth) < flowLevels.level;
+  });
+  flowView.classList.toggle("externals", flowLevels.level === last);
+  document.getElementById("level").textContent = flowLevels.level === last
+    ? `Level ${last} of ${last}: external calls shown`
+    : `Level ${flowLevels.level} of ${last}`;
+  document.getElementById("expand").disabled = flowLevels.level === last;
+  document.getElementById("collapse").disabled = flowLevels.level === 0;
 }
 
 function drawFlow() {
@@ -382,6 +421,7 @@ function drawFlow() {
   for (const section of DATA.flow) {
     flowView.append(html("h2", section.title), flowBlock(section.flow, 0));
   }
+  setFlowLevel(Math.min(3, flowLevels.deepest));
 }
 
 // Highlight the selection and search matches, opening whatever hides them.
@@ -394,6 +434,7 @@ function markFlow() {
     button.classList.toggle("match", Boolean(matches));
     if (matches) {
       for (let parent = button.closest("details"); parent; parent = parent.parentElement.closest("details")) parent.open = true;
+      if (button.closest(".ext")) flowView.classList.add("externals");
     }
   }
 }
@@ -551,11 +592,8 @@ for (const which of ["detailed", "summary"]) {
 }
 document.getElementById("zoom-in").addEventListener("click", () => zoomDiagram(1.25));
 document.getElementById("zoom-out").addEventListener("click", () => zoomDiagram(0.8));
-for (const [id, open] of [["expand", true], ["collapse", false]]) {
-  document.getElementById(id).addEventListener("click", () => {
-    flowView.querySelectorAll("details").forEach(details => { details.open = open; });
-  });
-}
+document.getElementById("expand").addEventListener("click", () => setFlowLevel(flowLevels.level + 1));
+document.getElementById("collapse").addEventListener("click", () => setFlowLevel(flowLevels.level - 1));
 document.getElementById("external").addEventListener("change", event => { state.external = event.target.checked; draw(); fit(0.75); });
 document.getElementById("isolate").addEventListener("change", event => { state.isolate = event.target.checked; draw(); fit(0.75); });
 document.getElementById("fit").addEventListener("click", () => fit());
