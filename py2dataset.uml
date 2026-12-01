@@ -37,30 +37,31 @@ while (More .py files under --start?) is (yes)
         endif
       else (no)
       endif
-      :append {instruction, input, output} to instruct_list;
+      :append {instruction, input, output} to the instruct rows;
     endwhile (done)
 
     :save_python_data()
-    - <name>.py.instruct.json
-    - <name>.py.details.yaml
+    - <name>.py.details.yaml (the complete record)
     - <name>.py.code_details.yaml
     - <name>.py.puml and <name>.py.summary.puml
-    - <name>.py.entire_code_graph.html (write_call_graph_html);
+    - <name>.py.entire_code_graph.html (write_call_graph_html)
+    - <name>.py.instruct.json, if instruct;
 
     if (failed, or the model produced no documentation) then (yes)
       :record the failure for report.json;
     else (no)
-      :write <name>.py.instruct.json.sha1;
+      :write <name>.py.details.yaml.sha1;
     endif
   endif
 endwhile (done)
 
 :prune_orphaned_outputs(): drop outputs whose source is gone;
 
-:combine_json_files()
-- instruct.json: instruction/input/output rows
-- document_code.json: document/code pairs, if use_llm
-- sharegpt.json: system/human/gpt conversations, if use_llm
+:combine_outputs()
+- sharegpt.json: system/human/gpt conversations, unless sharegpt=false
+- document_code.json: document/code pairs, if document_code
+  (both built from the details files; need use_llm)
+- instruct.json: instruction/input/output rows, if instruct
 - code_details.yaml: every file's code details
 - .html tables of the .json datasets, if html;
 

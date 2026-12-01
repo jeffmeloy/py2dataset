@@ -106,7 +106,9 @@ def read_file(file_path: Path) -> Dict:
         if file_type == "json":
             return json.load(f)
         if file_type == "yaml":
-            return yaml.load(f, Loader=yaml.SafeLoader)
+            # libyaml when present: details files are large, and the pure
+            # Python loader is several times slower.
+            return yaml.load(f, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
         return {}
 
 
@@ -198,108 +200,91 @@ def convert_json_to_html(directory: str) -> None:
 # ============================================================
 
 
-def combine_json_files(
-    directory: str, html: bool, questions: List[Dict]
+def combine_outputs(
+    directory: str,
+    html: bool = False,
+    instruct: bool = False,
+    document_code: bool = False,
+    sharegpt: bool = True,
 ) -> Dict[str, List[Dict]]:
-    """Aggregate per-file .instruct.json files into composite datasets.
+    """Build the combined datasets for an output directory.
 
-    Produces:
-      - instruct.json       (instruction/input/output triplets)
-      - document_code.json  (document/code pairs, if file_purpose answers exist)
-      - sharegpt.json       (system/human/gpt conversations)
-      - code_details.yaml   (merged per-file YAMLs)
-      - *.html              (optional, if html=True)
+    Each JSON dataset is written only when its flag is set:
+      - instruct.json       instruction/input/output rows, from the per-file
+                            .instruct.json files (which need --instruct too)
+      - document_code.json  document/code pairs
+      - sharegpt.json       system/human/gpt conversations
+    The last two come from the per-file .details.yaml, which holds the source
+    and the model-written documentation, so they exist only for files the
+    model documented. code_details.yaml (merged per-file YAMLs) is always
+    written. Returns the datasets built, keyed by name.
     """
-    logging.info(f"Combining JSON files in {directory}")
+    logging.info(f"Combining outputs in {directory}")
     out_dir = Path(directory)
+    datasets: Dict[str, List[Dict]] = {}
 
-    # --- instruct.json ---
-    # code_filenames is parallel to combined_data *entry for entry*: a source
-    # file contributes N entries, so its name must be repeated N times. Appending
-    # once per file silently truncated document_code/sharegpt to a single row.
-    combined_data: List[Dict] = []
-    code_filenames: List[str] = []
-    # Only the per-file outputs, in sorted order: rglob yields directory order,
-    # which is alphabetical on NTFS but hash order on ext4, so an unsorted walk
-    # made instruct.json differ between platforms.
-    for json_file in sorted(out_dir.rglob("*.instruct.json")):
-        try:
-            file_data = read_file(json_file)
-        except Exception as e:
-            logging.info(f"Failed reading: {json_file}. Error: {e}")
-            continue
-        if not file_data:
-            continue
-        if not isinstance(file_data, list):
-            # Not a per-file instruct list (e.g. a stray report or config).
-            logging.info(f"Skipping non-list JSON: {json_file}")
-            continue
-        cleaned_name = (
-            json_file.relative_to(out_dir)
-            .with_suffix("")
-            .as_posix()
-            .replace(".instruct", "")
-        )
-        combined_data.extend(file_data)
-        code_filenames.extend([cleaned_name] * len(file_data))
-    write_file(combined_data, out_dir / "instruct.json")
+    # Sorted: rglob yields directory order, which differs between filesystems.
+    if instruct:
+        rows: List[Dict] = []
+        for json_file in sorted(out_dir.rglob("*.instruct.json")):
+            try:
+                file_rows = read_file(json_file)
+            except Exception as e:
+                logging.info(f"Failed reading: {json_file}. Error: {e}")
+                continue
+            if isinstance(file_rows, list):
+                rows.extend(file_rows)
+        datasets["instruct"] = rows
 
-    # --- document_code.json ---
-    logging.info(f"Generating document_code.json file in {directory}")
-    purpose_question = next(
-        (q["text"] for q in questions if q["id"] == "file_purpose"), ""
-    ).split("{filename}")[0]
+    if document_code or sharegpt:
+        pairs = []
+        for details_file in sorted(out_dir.rglob("*.details.yaml")):
+            try:
+                file_info = read_file(details_file)["file_info"]
+            except Exception as e:
+                logging.info(f"Failed reading: {details_file}. Error: {e}")
+                continue
+            if file_info.get("purpose"):
+                name = details_file.relative_to(out_dir).as_posix()
+                pairs.append(
+                    {
+                        "document": file_info["purpose"],
+                        "code": f"```python\n{file_info['file_code']}\n```",
+                        "code_filename": name[: -len(".details.yaml")],
+                    }
+                )
+        if document_code:
+            datasets["document_code"] = pairs
+        if sharegpt:
+            system_value = (
+                "Generate functional Python code that meets the intent of the Code Documentation. "
+                "If the Code Documentation is incomplete or unclear, use your judgement to complete the code."
+            )
+            datasets["sharegpt"] = []
+            for pair in pairs:
+                conversations = [
+                    {"from": "system", "value": system_value},
+                    {
+                        "from": "human",
+                        "value": f"Create Python code based on this documentation: {pair['document']}",
+                    },
+                    {"from": "gpt", "value": pair["code"]},
+                ]
+                datasets["sharegpt"].append(
+                    {
+                        "conversations": conversations,
+                        "nbytes": sum(
+                            len(conv["value"].encode("utf-8")) for conv in conversations
+                        ),
+                        "source": pair["code_filename"],
+                    }
+                )
 
-    # Guarded: without a file_purpose question the prefix is "", and every
-    # string startswith(""), which turned the whole instruct set into pairs.
-    document_code = [
-        {
-            "document": item["output"],
-            "code": item["input"],
-            "code_filename": filename,
-        }
-        # strict: the two lists are built in lockstep, so any future desync
-        # should raise here rather than silently truncate the dataset again.
-        for item, filename in zip(combined_data, code_filenames, strict=True)
-        if purpose_question
-        and isinstance(item, dict)
-        and str(item.get("instruction", "")).startswith(purpose_question)
-    ]
-    write_file(document_code, out_dir / "document_code.json")
-
-    # --- sharegpt.json ---
-    logging.info(f"Generating sharegpt.json file in {directory}")
-    system_value = (
-        "Generate functional Python code that meets the intent of the Code Documentation. "
-        "If the Code Documentation is incomplete or unclear, use your judgement to complete the code."
-    )
-    sharegpt = []
-    for item in document_code:
-        conversations = [
-            {"from": "system", "value": system_value},
-            {
-                "from": "human",
-                "value": f"Create Python code based on this documentation: {item['document']}",
-            },
-            {"from": "gpt", "value": item["code"]},
-        ]
-        sharegpt.append(
-            {
-                "conversations": conversations,
-                "nbytes": sum(
-                    len(conv["value"].encode("utf-8")) for conv in conversations
-                ),
-                "source": item["code_filename"],
-            }
-        )
-    write_file(sharegpt, out_dir / "sharegpt.json")
-    logging.info(
-        f"Combined {len(combined_data)} instruct entries into "
-        f"{len(document_code)} document/code pairs"
-    )
+    for name, data in datasets.items():
+        write_file(data, out_dir / f"{name}.json")
+        logging.info(f"Wrote {len(data)} entries to {name}.json")
 
     # --- code_details.yaml (concatenated) ---
-    logging.info(f"Combining *.code_details.yaml files in {directory}")
     code_details_chunks = []
     for yaml_file in sorted(out_dir.rglob("*.code_details.yaml")):
         try:
@@ -314,7 +299,7 @@ def combine_json_files(
         logging.info("Converting JSON files to HTML")
         convert_json_to_html(directory)
 
-    return {"instruct_list": combined_data}
+    return datasets
 
 
 # ============================================================
@@ -343,6 +328,22 @@ def _call_depth(G: nx.DiGraph) -> Dict[str, int]:
     }
 
 
+def definitions_of(file_details: Dict) -> Dict[str, Tuple[str, Dict]]:
+    """Every definition in a file: qualified name -> (kind, its details dict).
+
+    kind is function, class or method, which is also the prefix of that
+    dict's keys (`function_code`, `method_inputs`, ...).
+    """
+    definitions = {
+        name: ("function", info) for name, info in file_details["functions"].items()
+    }
+    for class_name, class_info in file_details["classes"].items():
+        definitions[class_name] = ("class", class_info)
+        for method_name, info in methods_of(class_info):
+            definitions[f"{class_name}.{method_name}"] = ("method", info)
+    return definitions
+
+
 def write_call_graph_html(file_details: Dict, title: str, output_file: Path) -> None:
     """Write the call graph as one self-contained, interactive HTML page.
 
@@ -360,15 +361,7 @@ def write_call_graph_html(file_details: Dict, title: str, output_file: Path) -> 
     G.add_edges_from((edge["source"], edge["target"]) for edge in graph["edges"])
     depth = _call_depth(G)
 
-    # Every definition in the file by qualified name; anything else is external.
-    definitions = {
-        name: ("function", info) for name, info in file_details["functions"].items()
-    }
-    for class_name, class_info in file_details["classes"].items():
-        definitions[class_name] = ("class", class_info)
-        for method_name, info in methods_of(class_info):
-            definitions[f"{class_name}.{method_name}"] = ("method", info)
-
+    definitions = definitions_of(file_details)  # anything else is external
     nodes = []
     for name in graph["nodes"]:
         kind, info = definitions.get(name, ("external", {}))
@@ -400,10 +393,15 @@ def write_call_graph_html(file_details: Dict, title: str, output_file: Path) -> 
 
 
 def save_python_data(
-    file_details: dict, instruct_list: list, relative_path: Path, output_dir: str
+    file_details: dict,
+    instruct_list: list,
+    relative_path: Path,
+    output_dir: str,
+    instruct: bool = False,
 ) -> None:
-    """Save per-file outputs: .instruct.json, .details.yaml, .code_details.yaml,
-    .puml and .summary.puml (PlantUML sources), and .entire_code_graph.html.
+    """Save per-file outputs: .details.yaml, .code_details.yaml, .puml and
+    .summary.puml (PlantUML sources), .entire_code_graph.html, and - only when
+    `instruct` is set - .instruct.json.
 
     Two diagrams are written per file: .puml renders every statement, and
     .summary.puml keeps only definitions, their signatures and their internal
@@ -424,7 +422,8 @@ def save_python_data(
     plant_uml_summary = file_details["file_info"].pop("plant_uml_summary", "")
     file_details["file_info"].pop("control_flow_structure", None)
 
-    write_file(instruct_list, output_subdir / f"{base_name}.instruct.json")
+    if instruct:
+        write_file(instruct_list, output_subdir / f"{base_name}.instruct.json")
     write_file(file_details, output_subdir / f"{base_name}.details.yaml")
 
     output_text = file_details["file_info"].get("code_qa_response", "")
@@ -665,6 +664,7 @@ class DatasetGenerator:
         Grouping is ~3.4x fewer calls and gives the model the whole object.
         """
         summary_context = f"{context}\nCode Summary:\n{response}"
+        definitions = definitions_of(self.file_details)
         for code_object, entries in self._group_code_qa().items():
             try:
                 facts = "; ".join(
@@ -706,6 +706,11 @@ class DatasetGenerator:
                         "Value": self.code_qa_dict[code_object]
                     }
                 self.code_qa_dict[code_object]["Purpose"] = item_response.strip()
+                # ...and on its entry in details.yaml, so a dataset can be
+                # built from that file alone.
+                if code_object in definitions:
+                    kind, info = definitions[code_object]
+                    info[f"{kind}_purpose"] = item_response.strip()
             except Exception as error:
                 logging.error(f"Failed to generate detailed response: {error}")
 
@@ -2398,7 +2403,11 @@ def process_single_python_file(params: Dict) -> Optional[Dict]:
             return {"file": pathname, "stage": "generate", "error": "no instruct data"}
 
         save_python_data(
-            file_details, instruct_data, params["relative_path"], params["output_dir"]
+            file_details,
+            instruct_data,
+            params["relative_path"],
+            params["output_dir"],
+            params["instruct"],
         )
         if generator.llm_error:
             # The structural outputs are saved, but the file is not done: it
@@ -2482,7 +2491,7 @@ def render_diagrams(output_dir: str, fmt: str = "svg") -> None:
 def prune_orphaned_outputs(output_dir: str, start: Path) -> int:
     """Delete per-file outputs whose source no longer exists under `start`.
 
-    The composite datasets are rebuilt from every *.instruct.json in the output
+    The composite datasets are rebuilt from every per-file output in the output
     directory, so the outputs of a deleted or renamed source kept contributing
     rows on every later run. Only this run's subtree (`output_dir/<start name>`)
     is examined, so several --start targets can still share one output
@@ -2491,13 +2500,13 @@ def prune_orphaned_outputs(output_dir: str, start: Path) -> int:
     subtree = Path(output_dir) / start.name
     root = start.parent
     removed = 0
-    for instruct in sorted(subtree.rglob("*.instruct.json")):
-        relative = instruct.relative_to(output_dir)
-        source = root / str(relative)[: -len(".instruct.json")]
+    for details in sorted(subtree.rglob("*.details.yaml")):
+        relative = details.relative_to(output_dir)
+        source = root / str(relative)[: -len(".details.yaml")]
         if source.is_file():
             continue
-        stem = instruct.name[: -len(".instruct.json")]  # e.g. "module.py"
-        for stale in instruct.parent.glob(f"{stem}.*"):
+        stem = details.name[: -len(".details.yaml")]  # e.g. "module.py"
+        for stale in details.parent.glob(f"{stem}.*"):
             if stale.is_file():
                 stale.unlink()
                 removed += 1
@@ -2526,6 +2535,9 @@ def py2dataset(
     html: bool = False,
     skip_regen: bool = False,
     render: bool = False,
+    instruct: bool = False,
+    document_code: bool = False,
+    sharegpt: bool = True,
 ) -> Dict[str, List[Dict]]:
     """Generate datasets by processing Python files within a directory.
 
@@ -2542,10 +2554,16 @@ def py2dataset(
         detailed: Per-code-object LLM analysis. Default: False.
         html: Also write HTML outputs. Default: False.
         render: Also render .puml diagrams to .svg (needs Java). Default: False.
-        skip_regen: Skip files whose source hash is unchanged. Default: False.
+        skip_regen: Skip files whose source and settings are unchanged.
+            Default: False.
+        instruct: Write <name>.py.instruct.json per file and the combined
+            instruct.json. Default: False.
+        document_code: Write document_code.json. Default: False.
+        sharegpt: Write sharegpt.json. Default: True.
 
     Returns:
-        Dict with key "instruct_list" containing the combined instruction dataset.
+        The combined datasets that were built, keyed by name
+        ("instruct", "document_code", "sharegpt").
     """
     sys.setrecursionlimit(3000)  # AST parsing of deeply-nested code can exceed default
     logging.getLogger().setLevel(logging.WARNING if quiet else logging.INFO)
@@ -2573,6 +2591,7 @@ def py2dataset(
     settings = json.dumps(
         [
             questions,
+            instruct,
             use_llm,
             use_llm and detailed,
             model_config_file.read_text(encoding="utf-8")
@@ -2588,6 +2607,7 @@ def py2dataset(
         "use_llm": use_llm,
         "model_config": model_config,
         "detailed": detailed,
+        "instruct": instruct,
     }
 
     failures: List[Dict] = []
@@ -2615,15 +2635,15 @@ def py2dataset(
 
         params["python_pathname"] = str(python_pathname)
         params["relative_path"] = python_pathname.relative_to(relative_root)
-        instruct_pathname = Path(resolved_output_dir) / params[
+        details_pathname = Path(resolved_output_dir) / params[
             "relative_path"
-        ].with_suffix(".py.instruct.json")
-        hash_pathname = Path(str(instruct_pathname) + ".sha1")
+        ].with_suffix(".py.details.yaml")
+        hash_pathname = Path(str(details_pathname) + ".sha1")
         current_hash = file_hash(python_pathname, settings)
 
         if (
             skip_regen
-            and instruct_pathname.exists()
+            and details_pathname.exists()
             and hash_pathname.exists()
             and hash_pathname.read_text(encoding="utf-8").strip() == current_hash
         ):
@@ -2644,7 +2664,7 @@ def py2dataset(
 
         # Only a successful run earns a sidecar; a failed one loses any old one,
         # so the next --skip_regen retries the file.
-        if failure is None and instruct_pathname.exists():
+        if failure is None and details_pathname.exists():
             hash_pathname.write_text(current_hash, encoding="utf-8")
         elif failure:
             hash_pathname.unlink(missing_ok=True)
@@ -2660,7 +2680,9 @@ def py2dataset(
         report_path.unlink(missing_ok=True)
 
     prune_orphaned_outputs(resolved_output_dir, start_path)
-    combined = combine_json_files(resolved_output_dir, html, questions)
+    combined = combine_outputs(
+        resolved_output_dir, html, instruct, document_code, sharegpt
+    )
     if render:
         render_diagrams(resolved_output_dir)
     return combined
@@ -2720,6 +2742,19 @@ CLI_OPTIONS = (
         "resident. Otherwise each file gets its own process with --use_llm.",
     ),
     ("detailed", False, "Also document each code object; requires --use_llm."),
+    (
+        "instruct",
+        False,
+        "Write the instruction/input/output rows: <name>.py.instruct.json "
+        "per file and the combined instruct.json.",
+    ),
+    ("document_code", False, "Write document_code.json (document/code pairs)."),
+    (
+        "sharegpt",
+        True,
+        "Write sharegpt.json (system/human/gpt conversations). On by "
+        "default; --sharegpt=false turns it off.",
+    ),
     ("html", False, "Also write HTML versions of the JSON datasets."),
     ("skip_regen", False, "Skip files whose source and settings are unchanged."),
     (
@@ -2759,7 +2794,7 @@ def parse_args(argv: List[str]) -> Dict:
                 f"--{name}",
                 nargs="?",
                 const=True,
-                default=False,
+                default=default,
                 type=cli_bool,
                 metavar="BOOL",
                 help=help_text,

@@ -59,9 +59,12 @@ python py2dataset.py <optional arguments>
 | `--quiet` | Limit logging output | False |
 | `--single_process` | Process all files in one process; faster, but the model stays resident | False |
 | `--detailed` | Additionally document each individual code object; requires `--use_llm` | False |
+| `--instruct` | Write the instruction/input/output rows (`<name>.py.instruct.json` and `instruct.json`) | False |
+| `--document_code` | Write `document_code.json` | False |
+| `--sharegpt` | Write `sharegpt.json`; turn off with `--sharegpt=false` | True |
 | `--html` | Also write HTML versions of the JSON datasets | False |
 | `--render` | Also render every `.puml` to `.svg` (needs Java) | False |
-| `--skip_regen` | Skip files whose source and settings (questions, `--use_llm`, `--detailed`, model config) are unchanged since their last successful run | False |
+| `--skip_regen` | Skip files whose source and settings (questions, `--instruct`, `--use_llm`, `--detailed`, model config) are unchanged since their last successful run | False |
 | `--I` | Interactive mode — prompts for each value | False |
 | `--version` | Print version and exit | |
 | `--help`, `-h` | Show help and exit | |
@@ -107,27 +110,29 @@ Per Python file:
 
 | File | Contents |
 |---|---|
-| `<name>.py.instruct.json` | Instruction/input/output triplets |
 | `<name>.py.details.yaml` | Full AST breakdown |
 | `<name>.py.code_details.yaml` | Organized summary of code objects |
 | `<name>.py.puml` | PlantUML activity diagram, every statement |
 | `<name>.py.summary.puml` | Activity diagram, structure only |
 | `<name>.py.entire_code_graph.html` | Interactive call graph (self-contained page) |
-| `<name>.py.instruct.json.sha1` | Hash of the source and run settings, for `--skip_regen` |
+| `<name>.py.details.yaml.sha1` | Hash of the source and run settings, for `--skip_regen` |
+| `<name>.py.instruct.json` | Instruction/input/output triplets (only with `--instruct`) |
 | `<name>.py.svg` / `<name>.py.summary.svg` | Rendered diagrams (requires `--render`) |
 
 Composite datasets, combined across all files:
 
 | File | Contents |
 |---|---|
-| `instruct.json` | Instruction/input/output dataset |
-| `document_code.json` | Document/code pairs (requires `--use_llm`) |
 | `sharegpt.json` | System/human/gpt conversations (requires `--use_llm`) |
+| `instruct.json` | Instruction/input/output dataset (only with `--instruct`) |
+| `document_code.json` | Document/code pairs (only with `--document_code`; requires `--use_llm`) |
 | `code_details.yaml` | Concatenated per-file code summaries |
 | `report.json` | Files that failed and at which stage, including files the model could not document (written when any did, removed again by a clean run) |
 | `*.html` | HTML views of the JSON datasets (requires `--html`) |
 
-`document_code.json` and `sharegpt.json` are built from the `file_purpose` answers, so both are empty without `--use_llm`.
+`<name>.py.details.yaml` is the complete record of a file: its source, every function, class and method with its code and facts, the call graph, and the model-written documentation. With `--detailed`, each function, class and method also carries its own `*_purpose` text. Any other dataset can be built from these files, which is why only `sharegpt.json` is written by default.
+
+`document_code.json` and `sharegpt.json` pair the model's `file_purpose` answer with the file's source, so both are empty without `--use_llm`.
 
 The output directory is additive across runs. Before combining, per-file outputs whose source no longer exists under `--start` are deleted, so a renamed or removed module stops contributing rows. Only the subtree for the current `--start` is touched, so several targets can share one output directory.
 
@@ -231,6 +236,6 @@ python py2dataset.py --start . --output_dir ./example_datasets --use_llm --singl
 python render_puml.py --start ./example_datasets --summary_only --format png
 ```
 
-Open `example_datasets/py2dataset/py2dataset.py.entire_code_graph.html` for the interactive call graph, and `example_datasets/document_code.json` for the model-written documentation.
+Open `example_datasets/py2dataset/py2dataset.py.entire_code_graph.html` for the interactive call graph, and `example_datasets/sharegpt.json` for the model-written documentation paired with the code.
 
 For the current API, read `py2dataset.py` — every public function carries a docstring, and `py2dataset.summary.puml` is the structural map of the whole module.

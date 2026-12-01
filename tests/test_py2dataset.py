@@ -172,9 +172,8 @@ def run(project: Path, out: Path, questions_path: str, **kwargs):
 def test_run_writes_per_file_and_combined_outputs(project, tmp_path, questions_path):
     out = tmp_path / "out"
     result = run(project, out, questions_path)
-    assert result["instruct_list"]
+    assert result == {"sharegpt": []}  # no model, so nothing to pair with code
     for name in (
-        "mod.py.instruct.json",
         "mod.py.details.yaml",
         "mod.py.code_details.yaml",
         "mod.py.puml",
@@ -182,8 +181,11 @@ def test_run_writes_per_file_and_combined_outputs(project, tmp_path, questions_p
         "mod.py.entire_code_graph.html",
     ):
         assert (out / "proj" / name).is_file(), name
-    for name in ("instruct.json", "document_code.json", "sharegpt.json"):
-        assert (out / name).is_file(), name
+    assert (out / "sharegpt.json").is_file() and (out / "code_details.yaml").is_file()
+    # The other JSON datasets are opt-in.
+    assert not (out / "instruct.json").exists()
+    assert not (out / "document_code.json").exists()
+    assert not (out / "proj" / "mod.py.instruct.json").exists()
     assert not (out / "report.json").exists()
     yaml.safe_load((out / "proj" / "mod.py.details.yaml").read_text(encoding="utf-8"))
     page = (out / "proj" / "mod.py.entire_code_graph.html").read_text(encoding="utf-8")
@@ -197,10 +199,10 @@ def test_run_writes_per_file_and_combined_outputs(project, tmp_path, questions_p
 def test_skip_regen_skips_an_unchanged_file(project, tmp_path, questions_path):
     out = tmp_path / "out"
     run(project, out, questions_path)
-    target = out / "proj" / "mod.py.instruct.json"
-    target.write_text("[]", encoding="utf-8")
+    target = out / "proj" / "mod.py.details.yaml"
+    target.write_text("{}", encoding="utf-8")
     run(project, out, questions_path, skip_regen=True)
-    assert target.read_text(encoding="utf-8") == "[]"  # untouched
+    assert target.read_text(encoding="utf-8") == "{}"  # untouched
     (project / "mod.py").write_text("def changed():\n    return 1\n", encoding="utf-8")
     run(project, out, questions_path, skip_regen=True)
     assert "changed" in target.read_text(encoding="utf-8")
@@ -210,13 +212,13 @@ def test_skip_regen_regenerates_when_the_questions_change(
     project, tmp_path, questions_path
 ):
     out = tmp_path / "out"
-    run(project, out, questions_path)
+    run(project, out, questions_path, instruct=True)
     questions = json.loads(Path(questions_path).read_text(encoding="utf-8"))
     for question in questions:
         question["text"] = question["text"].replace("Functions in", "Routines in")
     edited = tmp_path / "questions.json"
     edited.write_text(json.dumps(questions), encoding="utf-8")
-    run(project, out, str(edited), skip_regen=True)
+    run(project, out, str(edited), skip_regen=True, instruct=True)
     rows = json.loads((out / "proj" / "mod.py.instruct.json").read_text("utf-8"))
     assert any(row["instruction"].startswith("Routines in") for row in rows)
 
@@ -230,8 +232,8 @@ def test_llm_failure_is_reported_and_not_marked_done(
     run(project, out, questions_path, use_llm=True, single_process=True)
     report = json.loads((out / "report.json").read_text(encoding="utf-8"))
     assert report["failures"][0]["stage"] == "llm"
-    assert (out / "proj" / "mod.py.instruct.json").is_file()  # structure is kept
-    assert not (out / "proj" / "mod.py.instruct.json.sha1").exists()
+    assert (out / "proj" / "mod.py.details.yaml").is_file()  # structure is kept
+    assert not (out / "proj" / "mod.py.details.yaml.sha1").exists()
 
 
 def test_init_file_with_definitions_is_processed(project, tmp_path, questions_path):
@@ -240,18 +242,66 @@ def test_init_file_with_definitions_is_processed(project, tmp_path, questions_pa
     (project / "sub" / "__init__.py").write_text("from .x import y\n", "utf-8")
     out = tmp_path / "out"
     run(project, out, questions_path)
-    assert (out / "proj" / "__init__.py.instruct.json").is_file()
-    assert not (out / "proj" / "sub" / "__init__.py.instruct.json").exists()
+    assert (out / "proj" / "__init__.py.details.yaml").is_file()
+    assert not (out / "proj" / "sub" / "__init__.py.details.yaml").exists()
 
 
 def test_outputs_of_a_deleted_source_are_pruned(project, tmp_path, questions_path):
     (project / "gone.py").write_text("def g():\n    return 1\n", encoding="utf-8")
     out = tmp_path / "out"
     run(project, out, questions_path)
-    assert (out / "proj" / "gone.py.instruct.json").is_file()
+    assert (out / "proj" / "gone.py.details.yaml").is_file()
     (project / "gone.py").unlink()
     run(project, out, questions_path)
     assert not list((out / "proj").glob("gone.py.*"))
+
+
+def test_json_datasets_follow_their_flags(
+    project, tmp_path, questions_path, monkeypatch
+):
+    config = make_model_config(FakeLLM("Docs for the module."))
+    monkeypatch.setattr(p, "get_model", lambda pathname: config)
+    out = tmp_path / "out"
+    result = run(
+        project,
+        out,
+        questions_path,
+        use_llm=True,
+        single_process=True,
+        detailed=True,
+        instruct=True,
+        document_code=True,
+        sharegpt=False,
+    )
+    assert set(result) == {"instruct", "document_code"}
+    assert not (out / "sharegpt.json").exists()
+    assert (out / "proj" / "mod.py.instruct.json").is_file()
+    assert result["instruct"] == json.loads((out / "instruct.json").read_text("utf-8"))
+    (pair,) = result["document_code"]
+    assert pair["document"] == "Docs for the module."
+    assert pair["code_filename"] == "proj/mod.py"
+    assert pair["code"].startswith("```python\n") and "def merge(" in pair["code"]
+    # --detailed stores each object's purpose on its own entry in details.yaml.
+    details = yaml.safe_load((out / "proj" / "mod.py.details.yaml").read_text("utf-8"))
+    assert details["functions"]["merge"]["function_purpose"] == "Docs for the module."
+    assert details["classes"]["C"]["class_method_open"]["method_purpose"]
+
+
+def test_sharegpt_is_built_from_the_details_files(
+    project, tmp_path, questions_path, monkeypatch
+):
+    config = make_model_config(FakeLLM("Docs for the module."))
+    monkeypatch.setattr(p, "get_model", lambda pathname: config)
+    out = tmp_path / "out"
+    result = run(project, out, questions_path, use_llm=True, single_process=True)
+    (entry,) = result["sharegpt"]
+    assert [turn["from"] for turn in entry["conversations"]] == [
+        "system",
+        "human",
+        "gpt",
+    ]
+    assert entry["conversations"][1]["value"].endswith("Docs for the module.")
+    assert entry["source"] == "proj/mod.py"
 
 
 # --- CLI --------------------------------------------------------------------
@@ -266,6 +316,9 @@ def test_cli_defaults_and_value_forms():
     assert parse("--start", "repo", "--use_llm")["use_llm"] is True
     assert parse("--start=repo")["start"] == "repo"
     assert parse("--quiet=false")["quiet"] is False
+    assert parse()["sharegpt"] is True and parse()["instruct"] is False
+    assert parse("--sharegpt=false", "--instruct")["sharegpt"] is False
+    assert parse("--sharegpt=false", "--instruct")["instruct"] is True
 
 
 def test_cli_keeps_an_unquoted_path_with_spaces():
