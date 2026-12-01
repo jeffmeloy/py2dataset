@@ -48,7 +48,7 @@ partition #F1F3F5 "Imports and Globals" {
     :_TRY_NODES = tuple({ast.Try, getattr(ast, 'TryStar', ast.Try)});
     :_SUMMARY_KINDS = (('statements', 'statement', 'statements'), ('branches',\n'branch', 'branches'), ('loops', 'loop', 'loops'), ('try_blocks', 'try block',\n'try blocks'), ('matches', 'match', 'matches'), ('returns', 'return',\n'returns'), ('raises', 'raise', 'raises'));
     :_SUMMARY_TALLY = {'stmt': 'statements', 'import': 'statements', 'if':\n'branches', 'loop': 'loops', 'try': 'try_blocks', 'match': 'matches', 'return':\n'returns', 'raise': 'raises'};
-    :CLI_OPTIONS = (('start', '.', 'Starting directory, or a GitHub repository\nURL.'), ('output_dir', './dataset/', 'Directory to write output files.'),\n('questions_pathname', f'./{QUESTIONS_FILE}', 'Questions JSON file.'),\n('model_config_pathname', f'./{MODEL_CONFIG_FILE}', 'Model config YAML file.'),\n('use_llm', False, 'Use a language model to document each file's purpose.'),\n('quiet', False, 'Limit logging.'), ('single_process', False, 'Process every\nfile in one process: faster, but the model stays resident. Otherwise each file\ngets its own process with --use_llm.'), ('detailed', False, 'Also document each\ncode object; requires --use_llm.'), ('html', False, 'Also write HTML versions of\nthe JSON datasets.'), ('skip_regen', False, 'Skip files whose source and\nsettings are unchanged.'), ('render', False, 'Also render every .puml to .svg\nvia render_puml.py (needs Java and plantuml.jar; skipped with a warning if\neither is missing).'), ('I', False, 'Interactive mode: prompt for each value.'));
+    :CLI_OPTIONS = (('start', '.', 'Starting directory, or a GitHub repository\nURL.'), ('output_dir', './dataset/', 'Directory to write output files.'),\n('questions_pathname', f'./{QUESTIONS_FILE}', 'Questions JSON file.'),\n('model_config_pathname', f'./{MODEL_CONFIG_FILE}', 'Model config YAML file.'),\n('use_llm', False, 'Use a language model to document each file's purpose.'),\n('quiet', False, 'Limit logging.'), ('single_process', False, 'Process every\nfile in one process: faster, but the model stays resident. Otherwise each file\ngets its own process with --use_llm.'), ('detailed', False, 'Also document each\ncode object; requires --use_llm.'), ('instruct', False, 'Write the\ninstruction/input/output rows: <name>.py.instruct.json per file and the combined\ninstruct.json.'), ('document_code', False, 'Write document_code.json\n(document/code pairs).'), ('sharegpt', True, 'Write sharegpt.json\n(system/human/gpt conversations). On by default; --sharegpt=false turns it\noff.'), ('html', False, 'Also write HTML versions of the JSON datasets.'),\n('skip_regen', False, 'Skip files whose source and settings are unchanged.'),\n('render', False, 'Also render every .puml to .svg via render_puml.py (needs\nJava and plantuml.jar; skipped with a warning if either is missing).'), ('I',\nFalse, 'Interactive mode: prompt for each value.'));
 }
 -- Module Body --
 partition #FFE8CC "Module Body" {
@@ -147,9 +147,9 @@ partition #D0EBFF "function process_single_python_file(params: Dict)" {
         if (not instruct_data) then (yes)
             :<b>return</b> {'file': pathname, 'stage': 'generate', 'error': 'no instruct data'}; <<#B2F2BB>>
         endif
-        :save_python_data(file_details, instruct_data, params['relative_path'],\nparams['output_dir']);
+        :save_python_data(file_details, instruct_data, params['relative_path'],\nparams['output_dir'], params['instruct']);
         -[#1971C2]-> calls;
-        :<b>save_python_data</b>(file_details, instruct_data, params['relative_path'], params['output_dir']); <<#DBE4FF>>
+        :<b>save_python_data</b>(file_details, instruct_data, params['relative_path'], params['output_dir'], p...); <<#DBE4FF>>
         if (generator.llm_error) then (yes)
             :<b>return</b> {'file': pathname, 'stage': 'llm', 'error': generator.llm_error}; <<#B2F2BB>>
         endif
@@ -926,6 +926,23 @@ partition #D0EBFF "function instantiate_model(model_config: Dict)" {
         :<b>return</b> None; <<#B2F2BB>>
     endswitch
 }
+partition #D0EBFF "function definitions_of(file_details: Dict)" {
+    :<b>def</b> definitions_of; <<#D0EBFF>>
+    note right
+      <b>args</b>: file_details
+      <b>returns</b>: definitions
+    end note
+    :definitions = {name: ('function', info) for name, info in\nfile_details['functions'].items()};
+    while (for (class_name, class_info) in file_details['classes'].items()) is (each)
+        :definitions[class_name] = ('class', class_info);
+        -[#1971C2]-> calls;
+        :<b>methods_of</b>(class_info); <<#DBE4FF>>
+        while (for (method_name, info) in methods_of(class_info)) is (each)
+            :definitions[f'{class_name}.{method_name}'] = ('method', info);
+        endwhile (done)
+    endwhile (done)
+    :<b>return</b> definitions; <<#B2F2BB>>
+}
 partition #D0EBFF "function unique_join(items: object)" {
     :<b>def</b> unique_join; <<#D0EBFF>>
     note right
@@ -941,7 +958,7 @@ partition #D0EBFF "function unique_join(items: object)" {
 partition #D0EBFF "function save_python_data(file_details: dict, instruct_list: list, relative_p..." {
     :<b>def</b> save_python_data; <<#D0EBFF>>
     note right
-      <b>args</b>: file_details, instruct_list, relative_path, output_dir
+      <b>args</b>: file_details, instruct_list, relative_path, output_dir, instruct
     end note
     :output_subdir = Path(output_dir) / relative_path.parent;
     :output_subdir.mkdir(parents=True, exist_ok=True);
@@ -949,9 +966,11 @@ partition #D0EBFF "function save_python_data(file_details: dict, instruct_list: 
     :plant_uml = file_details['file_info'].pop('plant_uml', '');
     :plant_uml_summary = file_details['file_info'].pop('plant_uml_summary', '');
     :file_details['file_info'].pop('control_flow_structure', None);
-    :write_file(instruct_list, output_subdir / f'{base_name}.instruct.json');
-    -[#1971C2]-> calls;
-    :<b>write_file</b>(instruct_list, output_subdir / f'{base_name}.instruct.json'); <<#DBE4FF>>
+    if (instruct) then (yes)
+        :write_file(instruct_list, output_subdir / f'{base_name}.instruct.json');
+        -[#1971C2]-> calls;
+        :<b>write_file</b>(instruct_list, output_subdir / f'{base_name}.instruct.json'); <<#DBE4FF>>
+    endif
     :write_file(file_details, output_subdir / f'{base_name}.details.yaml');
     -[#1971C2]-> calls;
     :<b>write_file</b>(file_details, output_subdir / f'{base_name}.details.yaml'); <<#DBE4FF>>
@@ -1002,15 +1021,9 @@ partition #D0EBFF "function write_call_graph_html(file_details: Dict, title: str
     :depth = _call_depth(G);
     -[#1971C2]-> calls;
     :<b>_call_depth</b>(G); <<#DBE4FF>>
-    :definitions = {name: ('function', info) for name, info in\nfile_details['functions'].items()};
-    while (for (class_name, class_info) in file_details['classes'].items()) is (each)
-        :definitions[class_name] = ('class', class_info);
-        -[#1971C2]-> calls;
-        :<b>methods_of</b>(class_info); <<#DBE4FF>>
-        while (for (method_name, info) in methods_of(class_info)) is (each)
-            :definitions[f'{class_name}.{method_name}'] = ('method', info);
-        endwhile (done)
-    endwhile (done)
+    :definitions = definitions_of(file_details);
+    -[#1971C2]-> calls;
+    :<b>definitions_of</b>(file_details); <<#DBE4FF>>
     :nodes = [];
     while (for name in graph['nodes']) is (each)
         :kind, info = definitions.get(name, ('external', {}));
@@ -1046,7 +1059,7 @@ partition #D0EBFF "function parse_args(argv: List[str])" {
     :parser = argparse.ArgumentParser(description='Generate structured datasets from\nPython source code.', epilog='Requires Python 3.10+.', allow_abbrev=False);
     while (for (name, default, help_text) in CLI_OPTIONS) is (each)
         if (isinstance(default, bool)) then (yes)
-            :parser.add_argument(f'--{name}', nargs='?', const=True, default=False,\ntype=cli_bool, metavar='BOOL', help=help_text);
+            :parser.add_argument(f'--{name}', nargs='?', const=True, default=default,\ntype=cli_bool, metavar='BOOL', help=help_text);
         else (no)
             :parser.add_argument(f'--{name}', nargs='+', default=[default], metavar='VALUE',\nhelp=f'{help_text} Default: {default}');
         endif
@@ -1139,8 +1152,8 @@ partition #D0EBFF "function py2dataset(start: str='', output_dir: str='', questi
     -[#1971C2]-> calls;
     :<b>get_questions</b>(questions_pathname); <<#DBE4FF>>
     :model_config_file = Path(model_config_pathname or MODEL_CONFIG_FILE);
-    :settings = json.dumps([questions, use_llm, use_llm and detailed,\nmodel_config_file.read_text(encoding='utf-8') if use_llm and\nmodel_config_file.is_file() else '']);
-    :params = {'output_dir': resolved_output_dir, 'model_config_pathname':\nmodel_config_pathname, 'questions': questions, 'use_llm': use_llm,\n'model_config': model_config, 'detailed': detailed};
+    :settings = json.dumps([questions, instruct, use_llm, use_llm and detailed,\nmodel_config_file.read_text(encoding='utf-8') if use_llm and\nmodel_config_file.is_file() else '']);
+    :params = {'output_dir': resolved_output_dir, 'model_config_pathname':\nmodel_config_pathname, 'questions': questions, 'use_llm': use_llm,\n'model_config': model_config, 'detailed': detailed, 'instruct': instruct};
     :failures: List[Dict] = [];
     :relative_root = start_path.parent;
     :processed = 0;
@@ -1153,12 +1166,12 @@ partition #D0EBFF "function py2dataset(start: str='', output_dir: str='', questi
         endif
         :params['python_pathname'] = str(python_pathname);
         :params['relative_path'] = python_pathname.relative_to(relative_root);
-        :instruct_pathname = Path(resolved_output_dir) /\nparams['relative_path'].with_suffix('.py.instruct.json');
-        :hash_pathname = Path(str(instruct_pathname) + '.sha1');
+        :details_pathname = Path(resolved_output_dir) /\nparams['relative_path'].with_suffix('.py.details.yaml');
+        :hash_pathname = Path(str(details_pathname) + '.sha1');
         :current_hash = file_hash(python_pathname, settings);
         -[#1971C2]-> calls;
         :<b>file_hash</b>(python_pathname, settings); <<#DBE4FF>>
-        if (skip_regen and instruct_pathname.exists() and hash_pathname.exists() and (has...) then (yes)
+        if (skip_regen and details_pathname.exists() and hash_pathname.exists() and (hash...) then (yes)
             :continue;
         endif
         if (model_config is None and use_llm) then (yes)
@@ -1177,7 +1190,7 @@ partition #D0EBFF "function py2dataset(start: str='', output_dir: str='', questi
             :failures.append(failure);
         endif
         :processed += 1;
-        if (failure is None and instruct_pathname.exists()) then (yes)
+        if (failure is None and details_pathname.exists()) then (yes)
             :hash_pathname.write_text(current_hash, encoding='utf-8');
         elseif (failure) then (yes)
             :hash_pathname.unlink(missing_ok=True);
@@ -1196,9 +1209,9 @@ partition #D0EBFF "function py2dataset(start: str='', output_dir: str='', questi
     :prune_orphaned_outputs(resolved_output_dir, start_path);
     -[#1971C2]-> calls;
     :<b>prune_orphaned_outputs</b>(resolved_output_dir, start_path); <<#DBE4FF>>
-    :combined = combine_json_files(resolved_output_dir, html, questions);
+    :combined = combine_outputs(resolved_output_dir, html, instruct, document_code,\nsharegpt);
     -[#1971C2]-> calls;
-    :<b>combine_json_files</b>(resolved_output_dir, html, questions); <<#DBE4FF>>
+    :<b>combine_outputs</b>(resolved_output_dir, html, instruct, document_code, sharegpt); <<#DBE4FF>>
     if (render) then (yes)
         :render_diagrams(resolved_output_dir);
         -[#1971C2]-> calls;
@@ -1317,14 +1330,14 @@ partition #D0EBFF "function prune_orphaned_outputs(output_dir: str, start: Path)
     :subtree = Path(output_dir) / start.name;
     :root = start.parent;
     :removed = 0;
-    while (for instruct in sorted(subtree.rglob('*.instruct.json'))) is (each)
-        :relative = instruct.relative_to(output_dir);
-        :source = root / str(relative)[:-len('.instruct.json')];
+    while (for details in sorted(subtree.rglob('*.details.yaml'))) is (each)
+        :relative = details.relative_to(output_dir);
+        :source = root / str(relative)[:-len('.details.yaml')];
         if (source.is_file()) then (yes)
             :continue;
         endif
-        :stem = instruct.name[:-len('.instruct.json')];
-        while (for stale in instruct.parent.glob(f'{stem}.*')) is (each)
+        :stem = details.name[:-len('.details.yaml')];
+        while (for stale in details.parent.glob(f'{stem}.*')) is (each)
             if (stale.is_file()) then (yes)
                 :stale.unlink();
                 :removed += 1;
@@ -1337,58 +1350,68 @@ partition #D0EBFF "function prune_orphaned_outputs(output_dir: str, start: Path)
     endif
     :<b>return</b> removed; <<#B2F2BB>>
 }
-partition #D0EBFF "function combine_json_files(directory: str, html: bool, questions: List[Dict])" {
-    :<b>def</b> combine_json_files; <<#D0EBFF>>
+partition #D0EBFF "function combine_outputs(directory: str, html: bool=False, instruct: bool=Fal..." {
+    :<b>def</b> combine_outputs; <<#D0EBFF>>
     note right
-      <b>args</b>: directory, html, questions
-      <b>returns</b>: {'instruct_list': combined_data}
+      <b>args</b>: directory, html, instruct, document_code, sharegpt
+      <b>returns</b>: datasets
     end note
-    :logging.info(f'Combining JSON files in {directory}');
+    :logging.info(f'Combining outputs in {directory}');
     :out_dir = Path(directory);
-    :combined_data: List[Dict] = [];
-    :code_filenames: List[str] = [];
-    while (for json_file in sorted(out_dir.rglob('*.instruct.json'))) is (each)
-        switch (try)
-        case (try body)
-            :file_data = read_file(json_file);
-            -[#1971C2]-> calls;
-            :<b>read_file</b>(json_file); <<#DBE4FF>>
-        case (except Exception as e)
-            :logging.info(f'Failed reading: {json_file}. Error: {e}');
-            :continue;
-        endswitch
-        if (not file_data) then (yes)
-            :continue;
+    :datasets: Dict[str, List[Dict]] = {};
+    if (instruct) then (yes)
+        :rows: List[Dict] = [];
+        while (for json_file in sorted(out_dir.rglob('*.instruct.json'))) is (each)
+            switch (try)
+            case (try body)
+                :file_rows = read_file(json_file);
+                -[#1971C2]-> calls;
+                :<b>read_file</b>(json_file); <<#DBE4FF>>
+            case (except Exception as e)
+                :logging.info(f'Failed reading: {json_file}. Error: {e}');
+                :continue;
+            endswitch
+            if (isinstance(file_rows, list)) then (yes)
+                :rows.extend(file_rows);
+            endif
+        endwhile (done)
+        :datasets['instruct'] = rows;
+    endif
+    if (document_code or sharegpt) then (yes)
+        :pairs = [];
+        while (for details_file in sorted(out_dir.rglob('*.details.yaml'))) is (each)
+            switch (try)
+            case (try body)
+                :file_info = read_file(details_file)['file_info'];
+                -[#1971C2]-> calls;
+                :<b>read_file</b>(details_file); <<#DBE4FF>>
+            case (except Exception as e)
+                :logging.info(f'Failed reading: {details_file}. Error: {e}');
+                :continue;
+            endswitch
+            if (file_info.get('purpose')) then (yes)
+                :name = details_file.relative_to(out_dir).as_posix();
+                :pairs.append({'document': file_info['purpose'], 'code':\nf'```python\n{file_info['file_code']}\n```', 'code_filename':\nname[:-len('.details.yaml')]});
+            endif
+        endwhile (done)
+        if (document_code) then (yes)
+            :datasets['document_code'] = pairs;
         endif
-        if (not isinstance(file_data, list)) then (yes)
-            :logging.info(f'Skipping non-list JSON: {json_file}');
-            :continue;
+        if (sharegpt) then (yes)
+            :system_value = 'Generate functional Python code that meets the intent of the\nCode Documentation. If the Code Documentation is incomplete or unclear, use your\njudgement to complete the code.';
+            :datasets['sharegpt'] = [];
+            while (for pair in pairs) is (each)
+                :conversations = [{'from': 'system', 'value': system_value}, {'from': 'human',\n'value': f'Create Python code based on this documentation: {pair['document']}'},\n{'from': 'gpt', 'value': pair['code']}];
+                :datasets['sharegpt'].append({'conversations': conversations, 'nbytes':\nsum((len(conv['value'].encode('utf-8')) for conv in conversations)), 'source':\npair['code_filename']});
+            endwhile (done)
         endif
-        :cleaned_name =\njson_file.relative_to(out_dir).with_suffix('').as_posix().replace('.instruct',\n'');
-        :combined_data.extend(file_data);
-        :code_filenames.extend([cleaned_name] * len(file_data));
+    endif
+    while (for (name, data) in datasets.items()) is (each)
+        :write_file(data, out_dir / f'{name}.json');
+        -[#1971C2]-> calls;
+        :<b>write_file</b>(data, out_dir / f'{name}.json'); <<#DBE4FF>>
+        :logging.info(f'Wrote {len(data)} entries to {name}.json');
     endwhile (done)
-    :write_file(combined_data, out_dir / 'instruct.json');
-    -[#1971C2]-> calls;
-    :<b>write_file</b>(combined_data, out_dir / 'instruct.json'); <<#DBE4FF>>
-    :logging.info(f'Generating document_code.json file in {directory}');
-    :purpose_question = next((q['text'] for q in questions if q['id'] ==\n'file_purpose'), '').split('{filename}')[0];
-    :document_code = [{'document': item['output'], 'code': item['input'],\n'code_filename': filename} for item, filename in zip(combined_data,\ncode_filenames, strict=True) if purpose_question and isinstance(item, dict) and\nstr(item.get('instruction', '')).startswith(purpose_question)];
-    :write_file(document_code, out_dir / 'document_code.json');
-    -[#1971C2]-> calls;
-    :<b>write_file</b>(document_code, out_dir / 'document_code.json'); <<#DBE4FF>>
-    :logging.info(f'Generating sharegpt.json file in {directory}');
-    :system_value = 'Generate functional Python code that meets the intent of the\nCode Documentation. If the Code Documentation is incomplete or unclear, use your\njudgement to complete the code.';
-    :sharegpt = [];
-    while (for item in document_code) is (each)
-        :conversations = [{'from': 'system', 'value': system_value}, {'from': 'human',\n'value': f'Create Python code based on this documentation: {item['document']}'},\n{'from': 'gpt', 'value': item['code']}];
-        :sharegpt.append({'conversations': conversations, 'nbytes':\nsum((len(conv['value'].encode('utf-8')) for conv in conversations)), 'source':\nitem['code_filename']});
-    endwhile (done)
-    :write_file(sharegpt, out_dir / 'sharegpt.json');
-    -[#1971C2]-> calls;
-    :<b>write_file</b>(sharegpt, out_dir / 'sharegpt.json'); <<#DBE4FF>>
-    :logging.info(f'Combined {len(combined_data)} instruct entries into\n{len(document_code)} document/code pairs');
-    :logging.info(f'Combining *.code_details.yaml files in {directory}');
     :code_details_chunks = [];
     while (for yaml_file in sorted(out_dir.rglob('*.code_details.yaml'))) is (each)
         switch (try)
@@ -1405,13 +1428,13 @@ partition #D0EBFF "function combine_json_files(directory: str, html: bool, quest
         -[#1971C2]-> calls;
         :<b>convert_json_to_html</b>(directory); <<#DBE4FF>>
     endif
-    :<b>return</b> {'instruct_list': combined_data}; <<#B2F2BB>>
+    :<b>return</b> datasets; <<#B2F2BB>>
 }
 partition #D0EBFF "function read_file(file_path: Path)" {
     :<b>def</b> read_file; <<#D0EBFF>>
     note right
       <b>args</b>: file_path
-      <b>returns</b>: json.load(f), yaml.load(f, Loader=yaml.SafeLoader), {}
+      <b>returns</b>: json.load(f), yaml.load(f, Loader=getattr(yaml, 'CSafeLoader', yaml.SafeLoade...
     end note
     :file_type = file_path.suffix[1:];
     partition #E3FAFC "with file_path.open(encoding='utf-8') as f" {
@@ -1419,7 +1442,7 @@ partition #D0EBFF "function read_file(file_path: Path)" {
             :<b>return</b> json.load(f); <<#B2F2BB>>
         endif
         if (file_type == 'yaml') then (yes)
-            :<b>return</b> yaml.load(f, Loader=yaml.SafeLoader); <<#B2F2BB>>
+            :<b>return</b> yaml.load(f, Loader=getattr(yaml, 'CSafeLoader', yaml.SafeLoader)); <<#B2F2BB>>
         endif
         :<b>return</b> {}; <<#B2F2BB>>
     }
@@ -1492,13 +1515,8 @@ partition #D0EBFF "function render_diagrams(output_dir: str, fmt: str='svg')" {
     case (try body)
         :import render_puml;
     case (except ImportError)
-        switch (try)
-        case (try body)
-            :from . import render_puml;
-        case (except ImportError)
-            :logging.warning('--render: render_puml.py not importable; skipping');
-            :<b>return</b>; <<#B2F2BB>>
-        endswitch
+        :logging.warning('--render: render_puml.py not importable; skipping diagrams');
+        :<b>return</b>; <<#B2F2BB>>
     endswitch
     :java = render_puml.find_java();
     :jar = str(render_puml.DEFAULT_JAR);
@@ -2544,6 +2562,9 @@ partition #FFF3BF "class DatasetGenerator" {
           <b>args</b>: self, context, response
         end note
         :summary_context = f'{context}\nCode Summary:\n{response}';
+        :definitions = definitions_of(self.file_details);
+        -[#1971C2]-> calls;
+        :<b>definitions_of</b>(self.file_details); <<#DBE4FF>>
         -[#6741D9,dashed]-> invokes;
         :<b>DatasetGenerator._group_code_qa</b>(); <<#E5DBFF>>
         while (for (code_object, entries) in self._group_code_qa().items()) is (each)
@@ -2585,6 +2606,10 @@ partition #FFF3BF "class DatasetGenerator" {
                     :self.code_qa_dict[code_object] = {'Value': self.code_qa_dict[code_object]};
                 endif
                 :self.code_qa_dict[code_object]['Purpose'] = item_response.strip();
+                if (code_object in definitions) then (yes)
+                    :kind, info = definitions[code_object];
+                    :info[f'{kind}_purpose'] = item_response.strip();
+                endif
             case (except Exception as error)
                 :logging.error(f'Failed to generate detailed response: {error}');
             endswitch

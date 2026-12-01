@@ -55,7 +55,7 @@ partition #D0EBFF "function process_single_python_file(params: Dict)" {
     -[#C92A2A,dotted]-> instantiates;
     :new <b>DatasetGenerator</b>(file_details, params['relative_path'].as_posix(), params['questions'], params...); <<#FFDEEB>>
     -[#1971C2]-> calls;
-    :<b>save_python_data</b>(file_details, instruct_data, params['relative_path'], params['output_dir']); <<#DBE4FF>>
+    :<b>save_python_data</b>(file_details, instruct_data, params['relative_path'], params['output_dir'], p...); <<#DBE4FF>>
 }
 partition #D0EBFF "function get_python_file_details(file_path: str)" {
     :<b>def</b> get_python_file_details; <<#D0EBFF>>
@@ -382,6 +382,16 @@ partition #D0EBFF "function instantiate_model(model_config: Dict)" {
     end note
     :8 statements | 1 branch | 1 try block | 3 returns;
 }
+partition #D0EBFF "function definitions_of(file_details: Dict)" {
+    :<b>def</b> definitions_of; <<#D0EBFF>>
+    note right
+      <b>args</b>: file_details
+      <b>returns</b>: definitions
+    end note
+    :3 statements | 2 loops | 1 return;
+    -[#1971C2]-> calls;
+    :<b>methods_of</b>(class_info); <<#DBE4FF>>
+}
 partition #D0EBFF "function unique_join(items: object)" {
     :<b>def</b> unique_join; <<#D0EBFF>>
     note right
@@ -393,9 +403,9 @@ partition #D0EBFF "function unique_join(items: object)" {
 partition #D0EBFF "function save_python_data(file_details: dict, instruct_list: list, relative_p..." {
     :<b>def</b> save_python_data; <<#D0EBFF>>
     note right
-      <b>args</b>: file_details, instruct_list, relative_path, output_dir
+      <b>args</b>: file_details, instruct_list, relative_path, output_dir, instruct
     end note
-    :14 statements | 2 branches | 1 try block;
+    :14 statements | 3 branches | 1 try block;
     -[#1971C2]-> calls;
     :<b>write_file</b>(instruct_list, output_subdir / f'{base_name}.instruct.json'); <<#DBE4FF>>
     -[#1971C2]-> calls;
@@ -414,11 +424,11 @@ partition #D0EBFF "function write_call_graph_html(file_details: Dict, title: str
       <b>args</b>: file_details, title, output_file
       <b>returns</b>: None
     end note
-    :16 statements | 1 branch | 3 loops | 1 return;
+    :14 statements | 1 branch | 1 loop | 1 return;
     -[#1971C2]-> calls;
     :<b>_call_depth</b>(G); <<#DBE4FF>>
     -[#1971C2]-> calls;
-    :<b>methods_of</b>(class_info); <<#DBE4FF>>
+    :<b>definitions_of</b>(file_details); <<#DBE4FF>>
 }
 partition #D0EBFF "function _call_depth(G: nx.DiGraph)" {
     :<b>def</b> _call_depth; <<#D0EBFF>>
@@ -486,7 +496,7 @@ partition #D0EBFF "function py2dataset(start: str='', output_dir: str='', questi
     -[#1971C2]-> calls;
     :<b>prune_orphaned_outputs</b>(resolved_output_dir, start_path); <<#DBE4FF>>
     -[#1971C2]-> calls;
-    :<b>combine_json_files</b>(resolved_output_dir, html, questions); <<#DBE4FF>>
+    :<b>combine_outputs</b>(resolved_output_dir, html, instruct, document_code, sharegpt); <<#DBE4FF>>
     -[#1971C2]-> calls;
     :<b>render_diagrams</b>(resolved_output_dir); <<#DBE4FF>>
 }
@@ -530,17 +540,17 @@ partition #D0EBFF "function prune_orphaned_outputs(output_dir: str, start: Path)
     end note
     :11 statements | 3 branches | 2 loops | 1 return;
 }
-partition #D0EBFF "function combine_json_files(directory: str, html: bool, questions: List[Dict])" {
-    :<b>def</b> combine_json_files; <<#D0EBFF>>
+partition #D0EBFF "function combine_outputs(directory: str, html: bool=False, instruct: bool=Fal..." {
+    :<b>def</b> combine_outputs; <<#D0EBFF>>
     note right
-      <b>args</b>: directory, html, questions
-      <b>returns</b>: {'instruct_list': combined_data}
+      <b>args</b>: directory, html, instruct, document_code, sharegpt
+      <b>returns</b>: datasets
     end note
-    :32 statements | 3 branches | 3 loops | 2 try blocks | 1 return;
+    :28 statements | 7 branches | 5 loops | 3 try blocks | 1 return;
     -[#1971C2]-> calls;
     :<b>read_file</b>(json_file); <<#DBE4FF>>
     -[#1971C2]-> calls;
-    :<b>write_file</b>(combined_data, out_dir / 'instruct.json'); <<#DBE4FF>>
+    :<b>write_file</b>(data, out_dir / f'{name}.json'); <<#DBE4FF>>
     -[#1971C2]-> calls;
     :<b>convert_json_to_html</b>(directory); <<#DBE4FF>>
 }
@@ -548,7 +558,7 @@ partition #D0EBFF "function read_file(file_path: Path)" {
     :<b>def</b> read_file; <<#D0EBFF>>
     note right
       <b>args</b>: file_path
-      <b>returns</b>: json.load(f), yaml.load(f, Loader=yaml.SafeLoader), {}
+      <b>returns</b>: json.load(f), yaml.load(f, Loader=getattr(yaml, 'CSafeLoader', yaml.SafeLoade...
     end note
     :1 statement | 2 branches | 3 returns;
 }
@@ -577,7 +587,7 @@ partition #D0EBFF "function render_diagrams(output_dir: str, fmt: str='svg')" {
       <b>args</b>: output_dir, fmt
       <b>returns</b>: None
     end note
-    :9 statements | 2 branches | 2 try blocks | 3 returns;
+    :8 statements | 2 branches | 1 try block | 3 returns;
 }
 -- Classes --
 partition #FFF3BF "class _NoAliasDumper(yaml.SafeDumper)" {
@@ -1202,7 +1212,9 @@ partition #FFF3BF "class DatasetGenerator" {
         note right
           <b>args</b>: self, context, response
         end note
-        :15 statements | 4 branches | 2 loops | 1 try block;
+        :18 statements | 5 branches | 2 loops | 1 try block;
+        -[#1971C2]-> calls;
+        :<b>definitions_of</b>(self.file_details); <<#DBE4FF>>
         -[#6741D9,dashed]-> invokes;
         :<b>DatasetGenerator._group_code_qa</b>(); <<#E5DBFF>>
         -[#6741D9,dashed]-> invokes;
