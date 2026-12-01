@@ -64,7 +64,7 @@ python py2dataset.py <optional arguments>
 | `--document_code` | Write `document_code.json` | False |
 | `--sharegpt` | Write `sharegpt.json`; turn off with `--sharegpt=false` | True |
 | `--html` | Also write HTML versions of the JSON datasets | False |
-| `--render` | Also render every `.puml` to `.png` (needs Java) | False |
+| `--render` | Also render summary diagrams to `.png` and detailed diagrams to `.svg` (needs Java) | False |
 | `--skip_regen` | Skip files whose source and settings (questions, `--instruct`, `--use_llm`, `--detailed`, model config) are unchanged since their last successful run | False |
 | `--I` | Interactive mode — prompts for each value | False |
 | `--version` | Print version and exit | |
@@ -118,7 +118,7 @@ Per Python file:
 | `<name>.py.entire_code_graph.html` | Interactive call graph (self-contained page) |
 | `<name>.py.details.yaml.sha1` | Hash of the source and run settings, for `--skip_regen` |
 | `<name>.py.instruct.json` | Instruction/input/output triplets (only with `--instruct`) |
-| `<name>.py.summary.png` / `<name>.py.detailed.png` | Rendered diagrams (requires `--render`) |
+| `<name>.py.summary.png` / `<name>.py.detailed.svg` | Rendered diagrams (requires `--render`) |
 
 Composite datasets, combined across all files:
 
@@ -164,10 +164,10 @@ A `sharegpt.json` entry:
 
 Two diagrams are written per file.
 
-- **Summary** (`.summary.puml`) is the logic flow. It starts where execution starts, keeps only the branches and loops that lead to a call into the file's own code, and follows each such call into the function it reaches, up to four calls deep. A file with no module-level calls, like most library modules, gets one flow per function that nothing else in the file calls. The same flow is stored in `details.yaml` as `file_info.logic_flow` and shown in the HTML page.
+- **Summary** (`.summary.puml`) is the logic flow. It starts where execution starts, keeps only the branches and loops that lead to a call into the file's own code, and follows each such call into the function it reaches. The diagram stops four calls deep to stay a summary; the stored flow and the HTML view go all the way down. A file with no module-level calls, like most library modules, gets one flow per function that nothing else in the file calls. The same flow is stored in `details.yaml` as `file_info.logic_flow` and shown in the HTML page.
 - **Detailed** (`.detailed.puml`) draws every statement, one definition at a time: imports and globals, the module body, then functions and classes in execution order.
 
-Both use PlantUML activity syntax, with colors distinguishing functions, methods and classes, and `switch`/`case` for try/except. Calls made through an object held in a variable (`generator.generate()`) cannot be resolved statically, so the flow does not follow them.
+Both use PlantUML activity syntax, with colors distinguishing functions, methods and classes, and `switch`/`case` for try/except. A call through a variable or `self` attribute that was assigned an instance of a class in the same file (`generator = DatasetGenerator(...)`, then `generator.generate()`) is followed to that class's method. Objects that arrive as parameters or from other modules cannot be resolved statically, so calls on them are not followed.
 
 ## Rendering diagrams
 
@@ -180,7 +180,7 @@ python render_puml.py --start ./dataset/
 | Argument | Description | Default |
 |---|---|---|
 | `--start <path>` | Directory to scan for `.puml` files | `./dataset/` |
-| `--format <fmt>` | `png` or `svg` | `png` |
+| `--format <fmt>` | `auto`, `png` or `svg`; `auto` renders summary diagrams to PNG and detailed diagrams to SVG | `auto` |
 | `--summary_only` | Render only `*.summary.puml` | False |
 | `--detailed_only` | Render only `*.detailed.puml` | False |
 | `--java <path>` | Java executable | auto-detected |
@@ -192,26 +192,26 @@ This needs a Java runtime and [plantuml.jar](https://github.com/plantuml/plantum
 
 `--render` on `py2dataset.py` runs the same step at the end of a generation, and downgrades to a warning if Java is unavailable.
 
-Summary diagrams render comfortably as PNG. For the detailed diagram of a large module use `--format svg`: it can exceed 80,000 pixels tall, and a PNG is cut off at `--limit` pixels (65,536 by default).
+Summary diagrams render comfortably as PNG. Detailed diagrams go to SVG because one for a large module can exceed 80,000 pixels tall, and a PNG is cut off at `--limit` pixels (65,536 by default). Rendered SVGs are given a real white background, so they stay readable in viewers with a dark background.
 
 ## Consolidating outputs
 
 Per-file outputs are convenient to browse and expensive to ship: a run over 106 libraries produced 221k files and 47 GB, most of it PNG and HTML views. `consolidate_outputs.py` folds an output tree into one gzip-compressed JSONL per library, one record per analysed source file. It keeps the code, the documentation, the per-function and per-class facts and the call graph, and leaves the views behind.
 
 ```bash
-python consolidate_outputs.py --root ./algs/ --output_dir ./consolidated/
+python consolidate_outputs.py --root ./dataset/ --output_dir ./consolidated/
 ```
 
 | Argument | Description | Default |
 |---|---|---|
-| `--root <path>` | Output tree; each top-level directory is one library | `./algs/` |
+| `--root <path>` | Output tree; each top-level directory is one library | `./dataset/` |
 | `--output_dir <path>` | Where `<library>.jsonl.gz` and `manifest.json` are written | `./consolidated/` |
 | `--questions_pathname <path>` | Questions file, used to recognise the documentation row | `./py2dataset_questions.json` |
 | `--libs <a,b,c>` | Only these libraries | all |
 | `--workers <n>` | Libraries processed in parallel | CPU count |
 | `--quiet` | Limit logging output | False |
 
-Each record carries `library`, `path`, `sha1`, `source`, `code`, `doc`, `dependencies`, `constants`, `functions`, `classes` (each with its `methods`) and `call_graph`. Outputs that versions before 3.0 wrote in the Windows locale encoding are decoded as such, and files that were cut off mid-write are rebuilt from the `.instruct.json` beside them with the structure re-derived by the analyser; `source` records which path produced each record. `manifest.json` summarises every library, including how many records were recovered.
+Each record carries `library`, `path`, `sha1`, `source`, `code`, `doc`, `dependencies`, `constants`, `functions`, `classes` (each with its `methods`), `call_graph` and `logic_flow`; functions, classes and methods carry their `purpose` when the run used `--detailed`. Outputs that versions before 3.0 wrote in the Windows locale encoding are decoded as such, and files that were cut off mid-write are rebuilt from the `.instruct.json` beside them with the structure re-derived by the analyser; `source` records which path produced each record. `manifest.json` summarises every library, including how many records were recovered.
 
 ## Tests
 
@@ -231,11 +231,11 @@ python -m pytest tests
 
 ## Documentation
 
-py2dataset documents itself. The `./example_datasets` directory holds its output run against its own three scripts with the WestLake-7B model, plus the summary diagrams rendered to PNG:
+py2dataset documents itself. The `./example_datasets` directory holds its output run against its own three scripts with the WestLake-7B model, plus the rendered diagrams:
 
 ```bash
 python py2dataset.py --start . --output_dir ./example_datasets --use_llm --single_process --detailed
-python render_puml.py --start ./example_datasets --summary_only
+python render_puml.py --start ./example_datasets
 ```
 
 Open `example_datasets/py2dataset/py2dataset.py.entire_code_graph.html` for the interactive call graph, and `example_datasets/sharegpt.json` for the model-written documentation paired with the code.

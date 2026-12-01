@@ -23,6 +23,7 @@ while (More .py files under --start?) is (yes)
     :get_python_file_details()
     - CodeVisitor: functions, classes, methods, constants
     - code_graph(): call graph, calls resolved by CallResolver
+      (including calls through instances held in variables)
     - build_control_flow() -> PlantUMLRenderer: detailed diagram
     - build_logic_flow(): the summary diagram and file_info.logic_flow;
 
@@ -67,7 +68,8 @@ endwhile (done)
 - .html tables of the .json datasets, if html;
 
 if (render) then (yes)
-  :render_diagrams(): .puml -> .png via render_puml.py (needs Java);
+  :render_diagrams(): summary -> .png, detailed -> .svg
+  via render_puml.py (needs Java);
 else (no)
 endif
 

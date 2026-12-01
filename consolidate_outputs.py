@@ -388,7 +388,7 @@ def consolidate_library(
 CLI_OPTIONS = (
     (
         "root",
-        "./algs/",
+        "./dataset/",
         "Output tree to consolidate; each top-level directory is one library.",
     ),
     ("output_dir", "./consolidated/", "Where <library>.jsonl.gz and manifest.json go."),
