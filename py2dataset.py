@@ -550,27 +550,35 @@ class DatasetGenerator:
 
     def _build_prompt(
         self, context: str, query: str, code_objects: Optional[str] = None
-    ) -> str:
-        """Fill the prompt template. `code_objects` defaults to the whole QA block.
+    ) -> Union[str, List[dict]]:
+        """Build one prompt. `code_objects` defaults to the whole QA block; the
+        detailed pass passes the values of a single fact instead.
 
-        The detailed pass overrides it with a single object: substituting the
-        full block and then string-replacing it back out put the entire
-        code_qa_response into every per-object prompt, which is what made
-        --detailed overflow context on large files.
+        With `prompt_template: "chat"` the result is a system and a user
+        message, and the model's own chat template (stored in the GGUF) does
+        the formatting. Otherwise it is one string, laid out by the template
+        text in the config.
         """
-        template = self.model_config["prompt_template"].format(
-            system_prompt=self.model_config["system_prompt"],
-            instruction_prompt=self.model_config["instruction_prompt"],
-        )
-        return template.format(
-            context=context,
-            query=query,
-            code_objects=(
+        values = {
+            "context": context,
+            "query": query,
+            "code_objects": (
                 self.code_qa_response if code_objects is None else code_objects
             ),
-        )
+        }
+        system_prompt = self.model_config["system_prompt"]
+        instruction_prompt = self.model_config["instruction_prompt"]
+        template = self.model_config["prompt_template"]
+        if template == "chat":
+            return [
+                {"role": "system", "content": system_prompt.format(**values)},
+                {"role": "user", "content": instruction_prompt.format(**values)},
+            ]
+        return template.format(
+            system_prompt=system_prompt, instruction_prompt=instruction_prompt
+        ).format(**values)
 
-    def _generate(self, prompt: str) -> str:
+    def _generate(self, prompt: Union[str, List[dict]]) -> str:
         """Run one completion and return its text.
 
         llama.cpp returns a CreateCompletionResponse mapping and defaults
@@ -578,6 +586,9 @@ class DatasetGenerator:
         than at construction. A backend that returns a plain string still works.
         """
         params = self.model_config["inference_model"].get("generation_params", {})
+        if isinstance(prompt, list):  # chat messages: the model's own template
+            response = self.llm.create_chat_completion(messages=prompt, **params)
+            return response["choices"][0]["message"]["content"] or ""
         response = self.llm(prompt, **params)
         if isinstance(response, str):
             return response
@@ -586,15 +597,20 @@ class DatasetGenerator:
         except (KeyError, IndexError, TypeError):
             return str(response)
 
-    def _token_count(self, prompt: str) -> int:
+    def _token_count(self, prompt: Union[str, List[dict]]) -> int:
         """Length of `prompt` in tokens; llama.cpp tokenizes bytes, not str."""
+        if isinstance(prompt, list):
+            # The chat template adds a few role markers around each message.
+            text = "\n".join(message["content"] for message in prompt)
+            return self._token_count(text) + 8 * len(prompt)
         try:
             return len(self.llm.tokenize(prompt.encode("utf-8")))
         except TypeError:
             return len(self.llm.tokenize(prompt))
 
     def _clean_llm_response(self, raw: str) -> str:
-        """Strip stop tokens and normalize whitespace in LLM output."""
+        """Strip stop tokens, any thinking block, and extra blank lines."""
+        raw = re.sub(r"<think>.*?</think>\s*", "", raw, flags=re.DOTALL)
         return (
             re.sub(r"\n\s*\n", "\n\n", raw)
             .replace("<|im_end|>", "")

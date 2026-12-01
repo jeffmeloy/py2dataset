@@ -470,3 +470,15 @@ def test_module_level_external_calls_do_not_make_an_entry_point(tmp_path):
     )
     flow = p.get_python_file_details(str(source))["file_info"]["logic_flow"]
     assert [section["title"] for section in flow] == ["api"]
+
+
+def test_chat_template_sends_system_and_user_messages(details, questions_path):
+    llm = FakeLLM("<think>\nplanning\n</think>\n\nThe answer.")
+    config = make_model_config(llm)
+    config["prompt_template"] = "chat"
+    _, rows = generate(details, questions_path, config)
+    (messages,) = llm.prompts
+    assert [message["role"] for message in messages] == ["system", "user"]
+    assert "def merge(" in messages[0]["content"]  # the source is the context
+    assert "I) Describe the Purpose" in messages[1]["content"]
+    assert answer(rows, "I) Describe the Purpose") == "The answer."  # thinking removed

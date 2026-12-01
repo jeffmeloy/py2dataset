@@ -87,6 +87,12 @@ class FakeLLM:
             raise self.reply
         return {"choices": [{"text": self.reply}]}
 
+    def create_chat_completion(self, messages, **params):
+        self.prompts.append(messages)
+        if isinstance(self.reply, Exception):
+            raise self.reply
+        return {"choices": [{"message": {"content": self.reply}}]}
+
 
 def make_model_config(llm, n_ctx: int = 0, max_tokens: int = 0) -> dict:
     """A model_config dict shaped like get_model's result, around a fake model."""

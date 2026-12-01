@@ -4,7 +4,13 @@ system_prompt: "Lang: English. Output Format: unformatted, outline. Task: Create
 # query is the "text" value from py2dataset_question.json for the "id":"file_purpose" question, code_objects are the code objects obtained from the AST
 instruction_prompt: "Analyze Context considering these objects:\n'{code_objects}'\n to comply with this instruction:\n'{query}'\n" 
 
-# Uncomment out the desired prompt template 
+# Uncomment out the desired prompt template
+# chat - use the chat template stored in the model file (GGUF). The system
+# prompt and instruction prompt are sent as system and user messages. This is
+# the right choice for current models, whose templates are too involved to
+# retype here.
+# prompt_template: "chat"
+
 # chatML
 # prompt_template: "<|im_start|>system\n{system_prompt}<|im_end|>\n<|im_start|>user\n{instruction_prompt}<|im_end|>\n<|im_start|>assistant\n"
 
