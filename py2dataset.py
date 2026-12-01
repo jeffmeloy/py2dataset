@@ -8,32 +8,11 @@ conversations) suitable for understanding codebases or training LLMs.
 
 Usage:
     python py2dataset.py [options]
-
-Optional arguments:
-    --start <path>              Starting directory or GitHub repo URL. Default: cwd.
-    --output_dir <path>         Output directory. Default: ./dataset/.
-    --questions_pathname <path> Questions JSON file. Default: ./py2dataset_questions.json.
-    --model_config_pathname <path>
-                                Model config YAML. Default: ./py2dataset_model_config.yaml.
-    --use_llm                   Use LLM for file-purpose answers. Default: False.
-    --quiet                     Limit logging. Default: False.
-    --single_process            Process all files in one process (faster, may leak
-                                memory on large repos). Default: False (each file
-                                gets its own process when --use_llm).
-    --detailed                  Per-code-object LLM analysis; requires --use_llm.
-                                Default: False.
-    --html                      Also write HTML versions of JSON outputs. Default: False.
-    --render                    Also render every .puml to .svg via render_puml.py.
-                                Needs Java + plantuml.jar; skipped with a warning
-                                if either is missing. Default: False.
-    --skip_regen                Skip files whose source hash is unchanged. Default: False.
-    --I                         Interactive mode. Default: False.
-    --version                   Print version and exit.
-    --help, -h                  Show this help and exit.
+    python py2dataset.py --help     (lists every option)
 
 Requires Python 3.10+.
 
-Version: 3.1.0
+Version: 3.2.0
 """
 
 __version__ = "3.2.0"
@@ -42,11 +21,11 @@ __version__ = "3.2.0"
 # Imports
 # ============================================================
 
-import os
 import sys
 import re
 import ast
 import string
+import argparse
 import copy
 import json
 import math
@@ -63,9 +42,10 @@ from multiprocessing import Process, Queue
 
 import yaml
 import networkx as nx
-import matplotlib.pyplot as plt
+import matplotlib
 
-from git import Repo, GitCommandError, InvalidGitRepositoryError, NoSuchPathError
+matplotlib.use("Agg")  # only ever writes PNGs: never open a GUI backend
+import matplotlib.pyplot as plt  # noqa: E402
 
 
 # ============================================================
@@ -203,9 +183,8 @@ def convert_json_to_html(directory: str) -> None:
             "  white-space: pre-line; vertical-align: top; word-wrap: break-word;}\n"
             "</style></head><body><table><thead><tr>\n"
         )
-        column_count = len(dataset[0].keys())
-        column_width = round(100 / column_count, 2)
-        for key in dataset[0].keys():
+        column_width = round(100 / len(dataset[0]), 2)
+        for key in dataset[0]:
             html_content += f'<th style="width: {column_width}%;">{key}</th>\n'
         html_content += "</tr></thead><tbody>\n"
 
@@ -765,12 +744,13 @@ class DatasetGenerator:
         why in llm_error.
         """
         info = self.file_details["file_info"]
-        for context in (
+        for attempt in (
             str(context),
             f"```python\n{info['file_code_simplified']}\n```",
             f"```python\n{info['file_summary']}\n```",
             "",
         ):
+            context = attempt
             prompt = self._build_prompt(context, query)
             fits, size = self._fits_context(prompt)
             logging.info(f"***Context Size: {size}")
@@ -801,7 +781,6 @@ class DatasetGenerator:
         self.format_response(documentation=response)
         info["purpose"] = response
         return response
-
 
     def _group_code_qa(self) -> Dict[str, List[Tuple[str, str, object]]]:
         """Bucket code_qa_list entries by the code object each describes.
@@ -987,7 +966,8 @@ class DatasetGenerator:
 # ============================================================
 
 
-METHOD_KEY = "class_method_"  # a class's details dict holds each method under this prefix
+# A class's details dict holds each of its methods under this key prefix.
+METHOD_KEY = "class_method_"
 
 
 def methods_of(class_info: Dict) -> Iterator[Tuple[str, Dict]]:
@@ -2518,7 +2498,9 @@ def get_model(model_config_pathname: str) -> Dict:
         model_config = yaml.safe_load(pathname.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as e:
         raise RuntimeError(f"Cannot read model config {pathname}: {e}") from e
-    if not isinstance(model_config, dict) or not all(k in model_config for k in required):
+    if not isinstance(model_config, dict) or not all(
+        k in model_config for k in required
+    ):
         raise RuntimeError(
             f"Model config {pathname} must define: {', '.join(required)}"
         )
@@ -2637,8 +2619,11 @@ def render_diagrams(output_dir: str, fmt: str = "svg") -> None:
     try:
         import render_puml
     except ImportError:
-        logging.warning("--render: render_puml.py not importable; skipping diagrams")
-        return
+        try:
+            from . import render_puml  # when py2dataset is imported as a package
+        except ImportError:
+            logging.warning("--render: render_puml.py not importable; skipping")
+            return
 
     java = render_puml.find_java()
     jar = str(render_puml.DEFAULT_JAR)
@@ -2777,7 +2762,9 @@ def py2dataset(
         # --start inside site-packages does not exclude itself. rglob matches
         # directories too, and repos do contain ones named like `QuantEcon.py`.
         if (
-            any(d in python_pathname.relative_to(start_path).parts for d in EXCLUDE_DIRS)
+            any(
+                d in python_pathname.relative_to(start_path).parts for d in EXCLUDE_DIRS
+            )
             or not python_pathname.is_file()
         ):
             continue
@@ -2797,9 +2784,13 @@ def py2dataset(
         hash_pathname = Path(str(instruct_pathname) + ".sha1")
         current_hash = file_hash(python_pathname, settings)
 
-        if skip_regen and instruct_pathname.exists() and hash_pathname.exists():
-            if hash_pathname.read_text(encoding="utf-8").strip() == current_hash:
-                continue
+        if (
+            skip_regen
+            and instruct_pathname.exists()
+            and hash_pathname.exists()
+            and hash_pathname.read_text(encoding="utf-8").strip() == current_hash
+        ):
+            continue
 
         # --- process (own process per file, or inline) ---
         if model_config is None and use_llm:
@@ -2839,21 +2830,31 @@ def py2dataset(
 
 
 # ============================================================
-# GitHub & CLI Helpers
+# GitHub & CLI
 # ============================================================
+
+
+def repo_name_from_url(url: str) -> str:
+    """Directory name for a clone: the repository name, minus a trailing .git."""
+    return url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
 
 
 def clone_github_repo(url: str) -> str:
     """Clone (or fetch + reset) a GitHub repo and return the local path."""
     try:
-        repo_name = Path(url).stem
-        repo_path = Path.cwd() / "githubrepos" / repo_name
+        # Imported here: only --start <github url> needs GitPython, and
+        # `import git` itself raises when no git executable is installed.
+        from git import Repo
+    except ImportError as e:
+        logging.error(f"Cloning needs GitPython and a git executable: {e}")
+        return ""
+    try:
+        repo_path = Path.cwd() / "githubrepos" / repo_name_from_url(url)
         if repo_path.exists():
             repo = Repo(repo_path)
             remote = repo.remote()
             remote.fetch()
-            # Reset to the fetched remote tip. Resetting to the local branch's
-            # own commit was a no-op, so a re-run never saw new upstream commits.
+            # Reset to the fetched remote tip, so a re-run sees new commits.
             try:
                 upstream = f"{remote.name}/{repo.active_branch.name}"
             except TypeError:  # detached HEAD
@@ -2862,151 +2863,108 @@ def clone_github_repo(url: str) -> str:
         else:
             Repo.clone_from(url, repo_path)
         return str(repo_path)
-    except (
-        GitCommandError,
-        InvalidGitRepositoryError,
-        NoSuchPathError,
-        ValueError,
-    ) as e:
+    except Exception as e:  # GitPython raises several unrelated error types
         logging.error(f"Error processing repository {url}: {e}")
         return ""
 
 
-def get_bool_from_input(input_str: str, current_value: bool) -> bool:
-    """Parse a yes/no/true/false string from interactive input."""
-    s = input_str.lower()
-    if s in ("t", "true", "y", "yes"):
+# (name, default, help). A bool default makes a flag; anything else takes a value.
+CLI_OPTIONS = (
+    ("start", ".", "Starting directory, or a GitHub repository URL."),
+    ("output_dir", "./dataset/", "Directory to write output files."),
+    ("questions_pathname", f"./{QUESTIONS_FILE}", "Questions JSON file."),
+    ("model_config_pathname", f"./{MODEL_CONFIG_FILE}", "Model config YAML file."),
+    ("use_llm", False, "Use a language model to document each file's purpose."),
+    ("quiet", False, "Limit logging."),
+    (
+        "single_process",
+        False,
+        "Process every file in one process: faster, but the model stays "
+        "resident. Otherwise each file gets its own process with --use_llm.",
+    ),
+    ("detailed", False, "Also document each code object; requires --use_llm."),
+    ("html", False, "Also write HTML versions of the JSON datasets."),
+    ("skip_regen", False, "Skip files whose source and settings are unchanged."),
+    (
+        "render",
+        False,
+        "Also render every .puml to .svg via render_puml.py (needs Java and "
+        "plantuml.jar; skipped with a warning if either is missing).",
+    ),
+    ("I", False, "Interactive mode: prompt for each value."),
+)
+
+
+def cli_bool(text: str) -> bool:
+    """Parse a yes/no/true/false value."""
+    if text.lower() in ("t", "true", "y", "yes", "1"):
         return True
-    if s in ("f", "false", "n", "no"):
+    if text.lower() in ("f", "false", "n", "no", "0"):
         return False
-    return current_value
-
-
-# ============================================================
-# CLI Argument Parser (hand-rolled for Windows path compatibility)
-# ============================================================
-#
-# We deliberately do NOT use argparse because it mishandles values that look
-# like flags (e.g. --start C:\repo\-backup) and depends on the shell to do
-# argv splitting correctly. This parser operates on the joined arg string and
-# supports three forms:
-#
-#   --flag                  (boolean, no value)
-#   --arg value             (space-separated, value may be quoted)
-#   --arg=value             (equals form, value may be quoted)
-#
-# The space-separated form is what Windows tab-autocomplete produces (the shell
-# wraps paths in quotes, which we strip). The equals form is a convenience.
-
-# Default parameter values
-_DEFAULT_PARAMS: Dict = {
-    "start": ".",
-    "output_dir": "./dataset/",
-    "questions_pathname": "./py2dataset_questions.json",
-    "model_config_pathname": "./py2dataset_model_config.yaml",
-    "use_llm": False,
-    "quiet": False,
-    "single_process": False,
-    "detailed": False,
-    "html": False,
-    "skip_regen": False,
-    "render": False,
-    "I": False,
-}
+    raise argparse.ArgumentTypeError(f"expected true or false, got {text!r}")
 
 
 def parse_args(argv: List[str]) -> Dict:
-    """Parse CLI arguments. Supports --flag, --arg value, and --arg=value.
+    """Parse CLI arguments into a dict keyed by option name.
 
-    See the module docstring above for rationale on not using argparse.
+    Accepts --flag, --flag=false, --arg value and --arg=value. A value may
+    span several words, so an unquoted Windows path with spaces
+    (`--start C:\\My Repo`) arrives intact. Unknown options are an error.
     """
-    params = dict(_DEFAULT_PARAMS)
-    arg_string = " ".join(argv[1:])
-
-    for arg in list(params.keys()):
-        # Form 1: --arg=value
-        eq_token = f"--{arg}="
-        if eq_token in arg_string:
-            value = arg_string.split(eq_token, 1)[1]
-            # Value ends at next " --" or end of string
-            value = value.split(" --", 1)[0].strip('"')
-            if isinstance(params[arg], bool):
-                params[arg] = value.lower() in ("true", "1", "yes", "t", "y")
-            else:
-                params[arg] = value
-            arg_string = arg_string.replace(f"{eq_token}{value}", "", 1)
-            continue
-
-        # Form 2: --arg value (space-separated)
-        # Also handles --arg as the last token (boolean only)
-        space_token = f"--{arg} "
-        end_token = f"--{arg}"  # for boolean at end of string
-        if space_token in arg_string:
-            if isinstance(params[arg], bool):
-                # Boolean flag with a trailing space - treat as flag, ignore value
-                params[arg] = True
-                arg_string = arg_string.replace(end_token, "", 1)
-            else:
-                value = (
-                    arg_string.split(space_token, 1)[1].split(" --", 1)[0].strip('"')
-                )
-                params[arg] = value
-                arg_string = arg_string.replace(f"{space_token}{value}", "", 1)
-        elif (
-            arg_string.endswith(end_token)
-            or f" {end_token}" in arg_string
-            or arg_string == end_token
-        ):
-            # Boolean flag at end of args or standalone
-            if isinstance(params[arg], bool):
-                params[arg] = True
-                arg_string = arg_string.replace(end_token, "", 1)
-
-    return params
-
-
-# ============================================================
-# Entry Point
-# ============================================================
+    parser = argparse.ArgumentParser(
+        description="Generate structured datasets from Python source code.",
+        epilog="Requires Python 3.10+.",
+        allow_abbrev=False,
+    )
+    for name, default, help_text in CLI_OPTIONS:
+        if isinstance(default, bool):
+            parser.add_argument(
+                f"--{name}",
+                nargs="?",
+                const=True,
+                default=False,
+                type=cli_bool,
+                metavar="BOOL",
+                help=help_text,
+            )
+        else:
+            parser.add_argument(
+                f"--{name}",
+                nargs="+",
+                default=[default],
+                metavar="VALUE",
+                help=f"{help_text} Default: {default}",
+            )
+    parser.add_argument(
+        "--version", action="version", version=f"py2dataset {__version__}"
+    )
+    return {
+        name: " ".join(value).strip('"') if isinstance(value, list) else value
+        for name, value in vars(parser.parse_args(argv[1:])).items()
+    }
 
 
 def main() -> None:
-    """CLI entry point. See module docstring at top of file for options."""
-    # --help / -h
-    if len(sys.argv) == 1 or "-h" in sys.argv or "--help" in sys.argv:
-        print(__doc__)
-        sys.exit(0)
+    """CLI entry point. Running with no arguments prints the help text."""
+    params = parse_args(sys.argv if len(sys.argv) > 1 else [sys.argv[0], "--help"])
 
-    # --version
-    if "--version" in sys.argv:
-        print(f"py2dataset {__version__}")
-        sys.exit(0)
-
-    params = parse_args(sys.argv)
-
-    # Interactive mode
     if params.pop("I"):
         print("Interactive mode, enter new values or press enter to keep.")
         for arg, value in params.items():
-            user_input = input(f"{arg} [{value}]: ").strip()
-            params[arg] = (
-                get_bool_from_input(user_input, value)
-                if isinstance(value, bool)
-                else user_input or value
-            )
+            answer = input(f"{arg} [{value}]: ").strip()
+            try:
+                if answer:
+                    params[arg] = (
+                        cli_bool(answer) if isinstance(value, bool) else answer
+                    )
+            except argparse.ArgumentTypeError:
+                pass  # not a yes/no answer: keep the current value
             print(f"{arg}: {params[arg]}")
 
-    # Resolve start: GitHub URL -> clone; valid dir -> use as-is; else cwd
     if params["start"].startswith("https://github.com/"):
         params["start"] = clone_github_repo(params["start"])
         if not params["start"]:
-            sys.exit(1)  # already logged; do not quietly fall back to the cwd
-    elif not Path(params["start"]).is_dir():
-        # Loud: a mistyped --start used to analyse the cwd without a word.
-        logging.warning(
-            f"--start {params['start']!r} is not a directory; using cwd {Path.cwd()}"
-        )
-        params["start"] = str(Path.cwd())
+            sys.exit(1)  # already logged
 
     try:
         py2dataset(**params)

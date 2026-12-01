@@ -11,7 +11,7 @@ skinparam NoteBorderColor #CED4DA
 start
 -- Imports and Globals --
 partition #F1F3F5 "Imports and Globals" {
-    :43 statements;
+    :44 statements;
 }
 -- Module Body --
 partition #FFE8CC "Module Body" {
@@ -22,11 +22,11 @@ partition #FFE8CC "Module Body" {
 -- Functions --
 partition #D0EBFF "function main()" {
     :<b>def</b> main; <<#D0EBFF>>
-    :16 statements | 5 branches | 1 loop | 1 try block;
+    :11 statements | 4 branches | 1 loop | 2 try blocks;
     -[#1971C2]-> calls;
-    :<b>parse_args</b>(sys.argv); <<#DBE4FF>>
+    :<b>parse_args</b>(sys.argv if len(sys.argv) > 1 else [sys.argv[0], '--help']); <<#DBE4FF>>
     -[#1971C2]-> calls;
-    :<b>get_bool_from_input</b>(user_input, value); <<#DBE4FF>>
+    :<b>cli_bool</b>(answer); <<#DBE4FF>>
     -[#1971C2]-> calls;
     :<b>clone_github_repo</b>(params['start']); <<#DBE4FF>>
     -[#1971C2]-> calls;
@@ -47,13 +47,13 @@ partition #D0EBFF "function process_single_python_file(params: Dict)" {
       <b>args</b>: params
       <b>returns</b>: {'file': pathname, 'stage': 'get_python_file_details', 'error': 'returned Non...
     end note
-    :6 statements | 3 branches | 2 try blocks | 5 returns;
+    :7 statements | 4 branches | 2 try blocks | 6 returns;
     -[#1971C2]-> calls;
     :<b>get_python_file_details</b>(pathname); <<#DBE4FF>>
     -[#1971C2]-> calls;
     :<b>get_model</b>(params['model_config_pathname']); <<#DBE4FF>>
-    -[#1971C2]-> calls;
-    :<b>get_python_datasets</b>(pathname, file_details, params['relative_path'].as_posix(), params['questions...); <<#DBE4FF>>
+    -[#C92A2A,dotted]-> instantiates;
+    :new <b>DatasetGenerator</b>(file_details, params['relative_path'].as_posix(), params['questions'], params...); <<#FFDEEB>>
     -[#1971C2]-> calls;
     :<b>save_python_data</b>(file_details, instruct_data, params['relative_path'], params['output_dir']); <<#DBE4FF>>
 }
@@ -67,7 +67,9 @@ partition #D0EBFF "function get_python_file_details(file_path: str)" {
     -[#C92A2A,dotted]-> instantiates;
     :new <b>CodeVisitor</b>(code, tree); <<#FFDEEB>>
     -[#1971C2]-> calls;
-    :<b>get_code_graph</b>(file_summary, file_ast); <<#DBE4FF>>
+    :<b>get_code_graph</b>(file_summary, file_ast, CallResolver(visitor.functions, visitor.classes)); <<#DBE4FF>>
+    -[#C92A2A,dotted]-> instantiates;
+    :new <b>CallResolver</b>(visitor.functions, visitor.classes); <<#FFDEEB>>
 }
 partition #D0EBFF "function own_nodes(node: ast.AST)" {
     :<b>def</b> own_nodes; <<#D0EBFF>>
@@ -77,16 +79,16 @@ partition #D0EBFF "function own_nodes(node: ast.AST)" {
     end note
     :2 statements | 1 return;
     -[#1971C2]-> calls;
-    :<b>walk</b>(node, True); <<#DBE4FF>>
-    partition #D0EBFF "function walk(current: ast.AST, is_root: bool)" {
-        :<b>def</b> walk; <<#D0EBFF>>
+    :<b>own_nodes.walk</b>(node, True); <<#DBE4FF>>
+    partition #D0EBFF "function own_nodes.walk(current: ast.AST, is_root: bool)" {
+        :<b>def</b> own_nodes.walk; <<#D0EBFF>>
         note right
           <b>args</b>: current, is_root
           <b>returns</b>: None
         end note
         :2 statements | 1 branch | 1 loop | 1 return;
         -[#1971C2]-> calls;
-        :<b>walk</b>(child, False); <<#DBE4FF>>
+        :<b>own_nodes.walk</b>(child, False); <<#DBE4FF>>
     }
 }
 partition #D0EBFF "function get_all_calls(node: ast.AST, scoped: bool=True)" {
@@ -119,6 +121,39 @@ partition #D0EBFF "function _unparse(node: ast.AST)" {
     end note
     :1 try block | 2 returns;
 }
+partition #D0EBFF "function argument_names(args: ast.arguments)" {
+    :<b>def</b> argument_names; <<#D0EBFF>>
+    note right
+      <b>args</b>: args
+      <b>returns</b>: names
+    end note
+    :4 statements | 2 branches | 1 return;
+}
+partition #D0EBFF "function bound_names(nodes: List[ast.AST])" {
+    :<b>def</b> bound_names; <<#D0EBFF>>
+    note right
+      <b>args</b>: nodes
+      <b>returns</b>: [sub.id for target in targets for sub in ast.walk(target) if isinstance(sub, ...
+    end note
+    :4 statements | 1 branch | 1 loop | 1 return;
+}
+partition #D0EBFF "function return_values(nodes: List[ast.AST])" {
+    :<b>def</b> return_values; <<#D0EBFF>>
+    note right
+      <b>args</b>: nodes
+      <b>returns</b>: [_unparse(node.value) if node.value is not None else 'None' for node in nodes...
+    end note
+    :1 return;
+    -[#1971C2]-> calls;
+    :<b>_unparse</b>(node.value); <<#DBE4FF>>
+}
+partition #D0EBFF "function methods_of(class_info: Dict)" {
+    :<b>def</b> methods_of; <<#D0EBFF>>
+    note right
+      <b>args</b>: class_info
+    end note
+    :1 statement | 1 branch | 1 loop;
+}
 partition #D0EBFF "function remove_docstring(tree: ast.AST)" {
     :<b>def</b> remove_docstring; <<#D0EBFF>>
     note right
@@ -137,72 +172,40 @@ partition #D0EBFF "function _is_docstring(node: ast.AST)" {
     end note
     :1 return;
 }
-partition #D0EBFF "function get_code_graph(file_summary: dict, file_ast: ast.AST, title: str='')" {
+partition #D0EBFF "function get_code_graph(file_summary: dict, file_ast: ast.AST, resolver: Call..." {
     :<b>def</b> get_code_graph; <<#D0EBFF>>
     note right
-      <b>args</b>: file_summary, file_ast, title
+      <b>args</b>: file_summary, file_ast, resolver, title
       <b>returns</b>: (entire_code_graph, structure, plant_uml, plant_uml_summary)
     end note
-    :11 statements | 2 try blocks | 1 return;
+    :10 statements | 2 try blocks | 1 return;
     -[#1971C2]-> calls;
-    :<b>code_graph</b>(file_summary); <<#DBE4FF>>
+    :<b>code_graph</b>(file_summary, resolver); <<#DBE4FF>>
     -[#1971C2]-> calls;
     :<b>reorganize_control_flow</b>(entire_code_graph, build_control_flow(file_ast.body)); <<#DBE4FF>>
     -[#1971C2]-> calls;
     :<b>build_control_flow</b>(file_ast.body); <<#DBE4FF>>
-    -[#1971C2]-> calls;
-    :<b>collect_symbols</b>(structure); <<#DBE4FF>>
-    -[#1971C2]-> calls;
-    :<b>get_plantuml</b>(structure, symbols, title); <<#DBE4FF>>
+    -[#C92A2A,dotted]-> instantiates;
+    :new <b>PlantUMLRenderer</b>(resolver, title); <<#FFDEEB>>
     -[#1971C2]-> calls;
     :<b>summarize_control_flow</b>(structure); <<#DBE4FF>>
 }
-partition #D0EBFF "function code_graph(file_summary: Dict[str, Union[Dict, str]])" {
+partition #D0EBFF "function code_graph(file_summary: Dict[str, Union[Dict, str]], resolver: Call..." {
     :<b>def</b> code_graph; <<#D0EBFF>>
     note right
-      <b>args</b>: file_summary
+      <b>args</b>: file_summary, resolver
       <b>returns</b>: {'nodes': list(G.nodes), 'edges': [{'source': s, 'target': t, **d} for s, t, ...
     end note
-    :16 statements | 8 loops | 1 return;
+    :13 statements | 1 branch | 6 loops | 1 return;
     -[#1971C2]-> calls;
-    :<b>add_edges_for_calls</b>(func_name, details['calls']); <<#DBE4FF>>
-    -[#1971C2]-> calls;
-    :<b>get_edge_data</b>(target_details, source_details, target); <<#DBE4FF>>
-    partition #D0EBFF "function get_edge_data(target_details: Optional[dict], source_details: Option..." {
-        :<b>def</b> get_edge_data; <<#D0EBFF>>
+    :<b>code_graph.signature_data</b>(method_details); <<#DBE4FF>>
+    partition #D0EBFF "function code_graph.signature_data(signature: Optional[dict])" {
+        :<b>def</b> code_graph.signature_data; <<#D0EBFF>>
         note right
-          <b>args</b>: target_details, source_details, target
-          <b>returns</b>: edge_data
+          <b>args</b>: signature
+          <b>returns</b>: {}, {'target_inputs': signature.get('inputs'), 'target_returns': sorted(set(s...
         end note
-        :4 statements | 2 branches | 1 return;
-    }
-    partition #D0EBFF "function add_edge_with_data(source: str, target: str, init_method: Optional[s..." {
-        :<b>def</b> add_edge_with_data; <<#D0EBFF>>
-        note right
-          <b>args</b>: source, target, init_method
-        end note
-        :3 statements;
-        -[#1971C2]-> calls;
-        :<b>get_edge_data</b>(target_details, source_details, target); <<#DBE4FF>>
-    }
-    partition #D0EBFF "function resolve_nested(source_name: str, called: str)" {
-        :<b>def</b> resolve_nested; <<#D0EBFF>>
-        note right
-          <b>args</b>: source_name, called
-          <b>returns</b>: candidate, None
-        end note
-        :3 statements | 1 branch | 1 loop | 2 returns;
-    }
-    partition #D0EBFF "function add_edges_for_calls(source_name: str, calls: List[str])" {
-        :<b>def</b> add_edges_for_calls; <<#D0EBFF>>
-        note right
-          <b>args</b>: source_name, calls
-        end note
-        :16 statements | 5 branches | 1 loop;
-        -[#1971C2]-> calls;
-        :<b>add_edge_with_data</b>(source_name, qualified); <<#DBE4FF>>
-        -[#1971C2]-> calls;
-        :<b>resolve_nested</b>(source_name, called); <<#DBE4FF>>
+        :1 branch | 2 returns;
     }
 }
 partition #D0EBFF "function reorganize_control_flow(code_graph_dict: Dict, control_flow_structur..." {
@@ -217,9 +220,9 @@ partition #D0EBFF "function reorganize_control_flow(code_graph_dict: Dict, contr
     -[#1971C2]-> calls;
     :<b>entry_point_names</b>(control_flow_structure); <<#DBE4FF>>
     -[#1971C2]-> calls;
-    :<b>sort_key</b>(item[0], item[1]); <<#DBE4FF>>
-    partition #D0EBFF "function sort_key(index: int, node: dict)" {
-        :<b>def</b> sort_key; <<#D0EBFF>>
+    :<b>reorganize_control_flow.sort_key</b>(item[0], item[1]); <<#DBE4FF>>
+    partition #D0EBFF "function reorganize_control_flow.sort_key(index: int, node: dict)" {
+        :<b>def</b> reorganize_control_flow.sort_key; <<#D0EBFF>>
         note right
           <b>args</b>: index, node
           <b>returns</b>: (0, entry.index(name), index), (1, ranks.get(name, unranked), index)
@@ -243,15 +246,15 @@ partition #D0EBFF "function entry_point_names(control_flow_structure: List[dict]
     end note
     :2 statements | 1 return;
     -[#1971C2]-> calls;
-    :<b>walk</b>(control_flow_structure); <<#DBE4FF>>
-    partition #D0EBFF "function walk(nodes: List[dict])" {
-        :<b>def</b> walk; <<#D0EBFF>>
+    :<b>entry_point_names.walk</b>(control_flow_structure); <<#DBE4FF>>
+    partition #D0EBFF "function entry_point_names.walk(nodes: List[dict])" {
+        :<b>def</b> entry_point_names.walk; <<#D0EBFF>>
         note right
           <b>args</b>: nodes
         end note
         :4 statements | 3 branches | 4 loops;
         -[#1971C2]-> calls;
-        :<b>walk</b>(ir_children(node)); <<#DBE4FF>>
+        :<b>entry_point_names.walk</b>(ir_children(node)); <<#DBE4FF>>
         -[#1971C2]-> calls;
         :<b>ir_children</b>(node); <<#DBE4FF>>
     }
@@ -264,74 +267,37 @@ partition #D0EBFF "function ir_children(node: dict)" {
     end note
     :3 statements | 3 loops | 1 return;
 }
-partition #D0EBFF "function build_control_flow(nodes: List[ast.AST], class_stack: Optional[List[..." {
+partition #D0EBFF "function build_control_flow(nodes: List[ast.AST], scope: Scope=Scope())" {
     :<b>def</b> build_control_flow; <<#D0EBFF>>
     note right
-      <b>args</b>: nodes, class_stack
+      <b>args</b>: nodes, scope
       <b>returns</b>: structure
     end note
-    :4 statements | 1 branch | 1 loop | 1 return;
+    :3 statements | 1 branch | 1 loop | 1 return;
     -[#1971C2]-> calls;
     :<b>_is_docstring</b>(node); <<#DBE4FF>>
     -[#1971C2]-> calls;
-    :<b>_build_node</b>(node, class_stack); <<#DBE4FF>>
+    :<b>_build_node</b>(node, scope); <<#DBE4FF>>
 }
-partition #D0EBFF "function _build_node(node: ast.AST, class_stack: List[str])" {
+partition #D0EBFF "function _build_node(node: ast.AST, scope: Scope)" {
     :<b>def</b> _build_node; <<#D0EBFF>>
     note right
-      <b>args</b>: node, class_stack
-      <b>returns</b>: {'kind': 'import', 'text': _unparse(node)}, {'kind': 'def', 'name': name, 'qu...
+      <b>args</b>: node, scope
+      <b>returns</b>: {'kind': 'import', 'text': _unparse(node)}, {'kind': 'def', 'name': node.name...
     end note
-    :18 statements | 15 branches | 2 loops | 12 returns;
+    :16 statements | 15 branches | 2 loops | 12 returns;
     -[#1971C2]-> calls;
     :<b>_unparse</b>(node); <<#DBE4FF>>
     -[#1971C2]-> calls;
-    :<b>_owner</b>(class_stack); <<#DBE4FF>>
+    :<b>argument_names</b>(node.args); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>return_values</b>(own_nodes(node)); <<#DBE4FF>>
     -[#1971C2]-> calls;
     :<b>own_nodes</b>(node); <<#DBE4FF>>
     -[#1971C2]-> calls;
-    :<b>build_control_flow</b>(node.body, class_stack + ['']); <<#DBE4FF>>
+    :<b>build_control_flow</b>(node.body, scope.in_function(qualname)); <<#DBE4FF>>
     -[#1971C2]-> calls;
     :<b>call_tuples</b>(node.test); <<#DBE4FF>>
-}
-partition #D0EBFF "function _owner(class_stack: List[str])" {
-    :<b>def</b> _owner; <<#D0EBFF>>
-    note right
-      <b>args</b>: class_stack
-      <b>returns</b>: class_stack[-1] if class_stack else ''
-    end note
-    :1 return;
-}
-partition #D0EBFF "function collect_symbols(structure: List[dict])" {
-    :<b>def</b> collect_symbols; <<#D0EBFF>>
-    note right
-      <b>args</b>: structure
-      <b>returns</b>: symbols
-    end note
-    :2 statements | 1 return;
-    -[#1971C2]-> calls;
-    :<b>walk</b>(structure); <<#DBE4FF>>
-    partition #D0EBFF "function walk(nodes: List[dict])" {
-        :<b>def</b> walk; <<#D0EBFF>>
-        note right
-          <b>args</b>: nodes
-        end note
-        :5 statements | 1 branch | 1 loop;
-        -[#1971C2]-> calls;
-        :<b>walk</b>(ir_children(node)); <<#DBE4FF>>
-        -[#1971C2]-> calls;
-        :<b>ir_children</b>(node); <<#DBE4FF>>
-    }
-}
-partition #D0EBFF "function get_plantuml(control_flow_structure: List[dict], symbols: Optional[D..." {
-    :<b>def</b> get_plantuml; <<#D0EBFF>>
-    note right
-      <b>args</b>: control_flow_structure, symbols, title
-      <b>returns</b>: PlantUMLRenderer(symbols, title).render_document(control_flow_structure)
-    end note
-    :1 return;
-    -[#C92A2A,dotted]-> instantiates;
-    :new <b>PlantUMLRenderer</b>(symbols, title); <<#FFDEEB>>
 }
 partition #D0EBFF "function bucket_top_level(structure: List[dict])" {
     :<b>def</b> bucket_top_level; <<#D0EBFF>>
@@ -394,9 +360,9 @@ partition #D0EBFF "function get_model(model_config_pathname: str)" {
       <b>args</b>: model_config_pathname
       <b>returns</b>: model_config
     end note
-    :8 statements | 3 branches | 1 try block | 1 return | 2 raises;
+    :7 statements | 2 branches | 1 try block | 1 return | 3 raises;
     -[#1971C2]-> calls;
-    :<b>resolve_model_path</b>(model_config, Path(model_config_pathname).resolve().parent); <<#DBE4FF>>
+    :<b>resolve_model_path</b>(model_config, pathname.resolve().parent); <<#DBE4FF>>
     -[#1971C2]-> calls;
     :<b>instantiate_model</b>(model_config['inference_model']); <<#DBE4FF>>
 }
@@ -416,32 +382,13 @@ partition #D0EBFF "function instantiate_model(model_config: Dict)" {
     end note
     :8 statements | 1 branch | 1 try block | 3 returns;
 }
-partition #D0EBFF "function get_python_datasets(file_path: str, file_details: dict, base_name: s..." {
-    :<b>def</b> get_python_datasets; <<#D0EBFF>>
+partition #D0EBFF "function unique_join(items: object)" {
+    :<b>def</b> unique_join; <<#D0EBFF>>
     note right
-      <b>args</b>: file_path, file_details, base_name, questions, model_config, detailed
-      <b>returns</b>: DatasetGenerator(file_path, file_details, base_name, questions, model_config,...
+      <b>args</b>: items
+      <b>returns</b>: ', '.join(dict.fromkeys((text for text in texts if text)))
     end note
-    :1 return;
-    -[#C92A2A,dotted]-> instantiates;
-    :new <b>DatasetGenerator</b>(file_path, file_details, base_name, questions, model_config, detailed); <<#FFDEEB>>
-}
-partition #D0EBFF "function get_unique_elements(input_str: str)" {
-    :<b>def</b> get_unique_elements; <<#D0EBFF>>
-    note right
-      <b>args</b>: input_str
-      <b>returns</b>: ', '.join(unique)
-    end note
-    :6 statements | 3 branches | 1 loop | 1 return;
-    -[#1971C2]-> calls;
-    :<b>element_generator</b>(text); <<#DBE4FF>>
-    partition #D0EBFF "function element_generator(s: str)" {
-        :<b>def</b> element_generator; <<#D0EBFF>>
-        note right
-          <b>args</b>: s
-        end note
-        :8 statements | 2 branches | 1 loop;
-    }
+    :2 statements | 1 branch | 1 return;
 }
 partition #D0EBFF "function save_python_data(file_details: dict, instruct_list: list, relative_p..." {
     :<b>def</b> save_python_data; <<#D0EBFF>>
@@ -467,11 +414,11 @@ partition #D0EBFF "function create_code_graph(file_details: Dict, base_name: str
       <b>args</b>: file_details, base_name, output_subdir
       <b>returns</b>: None
     end note
-    :8 statements | 2 branches | 1 return;
+    :9 statements | 2 branches | 1 return;
     -[#1971C2]-> calls;
     :<b>build_call_graph</b>(file_details); <<#DBE4FF>>
-    -[#1971C2]-> calls;
-    :<b>classify_graph_nodes</b>(file_details, G.nodes); <<#DBE4FF>>
+    -[#C92A2A,dotted]-> instantiates;
+    :new <b>CallResolver</b>(file_details['functions'], file_details['classes']); <<#FFDEEB>>
     -[#1971C2]-> calls;
     :<b>_render_call_graph</b>(G, kinds, output_subdir / f'{base_name}.{graph_type}.png'); <<#DBE4FF>>
 }
@@ -482,14 +429,6 @@ partition #D0EBFF "function build_call_graph(file_details: Dict)" {
       <b>returns</b>: G
     end note
     :5 statements | 1 branch | 1 loop | 1 return;
-}
-partition #D0EBFF "function classify_graph_nodes(file_details: Dict, nodes)" {
-    :<b>def</b> classify_graph_nodes; <<#D0EBFF>>
-    note right
-      <b>args</b>: file_details, nodes
-      <b>returns</b>: kinds
-    end note
-    :8 statements | 1 branch | 1 loop | 1 return;
 }
 partition #D0EBFF "function _render_call_graph(G: nx.DiGraph, kinds: Dict[str, str], output_file..." {
     :<b>def</b> _render_call_graph; <<#D0EBFF>>
@@ -551,25 +490,35 @@ partition #D0EBFF "function parse_args(argv: List[str])" {
     :<b>def</b> parse_args; <<#D0EBFF>>
     note right
       <b>args</b>: argv
-      <b>returns</b>: params
+      <b>returns</b>: {name: ' '.join(value).strip(''') if isinstance(value, list) else value for n...
     end note
-    :18 statements | 5 branches | 1 loop | 1 return;
+    :4 statements | 1 branch | 1 loop | 1 return;
 }
-partition #D0EBFF "function get_bool_from_input(input_str: str, current_value: bool)" {
-    :<b>def</b> get_bool_from_input; <<#D0EBFF>>
+partition #D0EBFF "function cli_bool(text: str)" {
+    :<b>def</b> cli_bool; <<#D0EBFF>>
     note right
-      <b>args</b>: input_str, current_value
-      <b>returns</b>: True, False, current_value
+      <b>args</b>: text
+      <b>returns</b>: True, False
     end note
-    :1 statement | 2 branches | 3 returns;
+    :2 branches | 2 returns | 1 raise;
 }
 partition #D0EBFF "function clone_github_repo(url: str)" {
     :<b>def</b> clone_github_repo; <<#D0EBFF>>
     note right
       <b>args</b>: url
-      <b>returns</b>: str(repo_path), ''
+      <b>returns</b>: '', str(repo_path)
     end note
-    :10 statements | 1 branch | 2 try blocks | 2 returns;
+    :11 statements | 1 branch | 3 try blocks | 3 returns;
+    -[#1971C2]-> calls;
+    :<b>repo_name_from_url</b>(url); <<#DBE4FF>>
+}
+partition #D0EBFF "function repo_name_from_url(url: str)" {
+    :<b>def</b> repo_name_from_url; <<#D0EBFF>>
+    note right
+      <b>args</b>: url
+      <b>returns</b>: url.rstrip('/').rsplit('/', 1)[-1].removesuffix('.git')
+    end note
+    :1 return;
 }
 partition #D0EBFF "function py2dataset(start: str='', output_dir: str='', questions_pathname: st..." {
     :<b>def</b> py2dataset; <<#D0EBFF>>
@@ -577,7 +526,7 @@ partition #D0EBFF "function py2dataset(start: str='', output_dir: str='', questi
       <b>args</b>: start, output_dir, questions_pathname, model_config_pathname, use_llm, quiet,...
       <b>returns</b>: combined
     end note
-    :37 statements | 10 branches | 1 loop | 3 try blocks | 1 return | 1 raise;
+    :35 statements | 11 branches | 1 loop | 1 return | 2 raises;
     -[#1971C2]-> calls;
     :<b>get_model</b>(model_config_pathname); <<#DBE4FF>>
     -[#1971C2]-> calls;
@@ -585,9 +534,7 @@ partition #D0EBFF "function py2dataset(start: str='', output_dir: str='', questi
     -[#1971C2]-> calls;
     :<b>get_questions</b>(questions_pathname); <<#DBE4FF>>
     -[#1971C2]-> calls;
-    :<b>get_start_dir</b>(start); <<#DBE4FF>>
-    -[#1971C2]-> calls;
-    :<b>file_hash</b>(python_pathname); <<#DBE4FF>>
+    :<b>file_hash</b>(python_pathname, settings); <<#DBE4FF>>
     -[#1971C2]-> calls;
     :<b>process_file_in_subprocess</b>(params); <<#DBE4FF>>
     -[#1971C2]-> calls;
@@ -595,7 +542,7 @@ partition #D0EBFF "function py2dataset(start: str='', output_dir: str='', questi
     -[#1971C2]-> calls;
     :<b>write_file</b>({'failures': failures, 'total': len(failures)}, report_path); <<#DBE4FF>>
     -[#1971C2]-> calls;
-    :<b>prune_orphaned_outputs</b>(resolved_output_dir, resolved_start, relative_root); <<#DBE4FF>>
+    :<b>prune_orphaned_outputs</b>(resolved_output_dir, start_path); <<#DBE4FF>>
     -[#1971C2]-> calls;
     :<b>combine_json_files</b>(resolved_output_dir, html, questions); <<#DBE4FF>>
     -[#1971C2]-> calls;
@@ -617,18 +564,10 @@ partition #D0EBFF "function get_questions(questions_pathname: str)" {
     end note
     :22 statements | 7 branches | 1 loop | 2 try blocks | 1 return;
 }
-partition #D0EBFF "function get_start_dir(start_dir: str='')" {
-    :<b>def</b> get_start_dir; <<#D0EBFF>>
-    note right
-      <b>args</b>: start_dir
-      <b>returns</b>: str(Path.cwd()), str(Path(start_dir).resolve()) if start_dir else str(Path.cw...
-    end note
-    :1 statement | 1 branch | 2 returns;
-}
-partition #D0EBFF "function file_hash(path: Path)" {
+partition #D0EBFF "function file_hash(path: Path, salt: str='')" {
     :<b>def</b> file_hash; <<#D0EBFF>>
     note right
-      <b>args</b>: path
+      <b>args</b>: path, salt
       <b>returns</b>: h.hexdigest()
     end note
     :2 statements | 1 loop | 1 return;
@@ -641,10 +580,10 @@ partition #D0EBFF "function process_file_in_subprocess(params: Dict)" {
     end note
     :8 statements | 1 try block | 1 return;
 }
-partition #D0EBFF "function prune_orphaned_outputs(output_dir: str, start: Path, relative_root: ..." {
+partition #D0EBFF "function prune_orphaned_outputs(output_dir: str, start: Path)" {
     :<b>def</b> prune_orphaned_outputs; <<#D0EBFF>>
     note right
-      <b>args</b>: output_dir, start, relative_root
+      <b>args</b>: output_dir, start
       <b>returns</b>: removed
     end note
     :11 statements | 3 branches | 2 loops | 1 return;
@@ -676,13 +615,13 @@ partition #D0EBFF "function convert_json_to_html(directory: str)" {
     note right
       <b>args</b>: directory
     end note
-    :19 statements | 2 branches | 4 loops | 2 try blocks;
+    :18 statements | 2 branches | 4 loops | 2 try blocks;
     -[#1971C2]-> calls;
     :<b>read_file</b>(json_file); <<#DBE4FF>>
     -[#1971C2]-> calls;
-    :<b>preserve_spacing</b>(value); <<#DBE4FF>>
-    partition #D0EBFF "function preserve_spacing(text: str, tab_width: int=4)" {
-        :<b>def</b> preserve_spacing; <<#D0EBFF>>
+    :<b>convert_json_to_html.preserve_spacing</b>(value); <<#DBE4FF>>
+    partition #D0EBFF "function convert_json_to_html.preserve_spacing(text: str, tab_width: int=4)" {
+        :<b>def</b> convert_json_to_html.preserve_spacing; <<#D0EBFF>>
         note right
           <b>args</b>: text, tab_width
           <b>returns</b>: text.replace(' ', '&nbsp;').replace('\t', '&nbsp;' * tab_width)
@@ -696,7 +635,7 @@ partition #D0EBFF "function render_diagrams(output_dir: str, fmt: str='svg')" {
       <b>args</b>: output_dir, fmt
       <b>returns</b>: None
     end note
-    :8 statements | 2 branches | 1 try block | 3 returns;
+    :9 statements | 2 branches | 2 try blocks | 3 returns;
 }
 -- Classes --
 partition #FFF3BF "class _NoAliasDumper(yaml.SafeDumper)" {
@@ -718,47 +657,53 @@ partition #FFF3BF "class CodeVisitor(ast.NodeVisitor)" {
     note right
       <b>inherits</b>: ast.NodeVisitor
     end note
-    :1 statement;
+    :2 statements;
     partition #D3F9D8 "method CodeVisitor.~__init~__(self, code: str, tree: ast.AST)" {
         :<b>def</b> CodeVisitor.~__init~__; <<#D3F9D8>>
         note right
           <b>args</b>: self, code, tree
         end note
-        :9 statements;
+        :7 statements;
+        -[#C92A2A,dotted]-> instantiates;
+        :new <b>Scope</b>(); <<#FFDEEB>>
     }
-    partition #D3F9D8 "method CodeVisitor.current_class(self)" {
-        :<b>def</b> CodeVisitor.current_class; <<#D3F9D8>>
+    partition #D3F9D8 "method CodeVisitor._visit_inside(self, node: ast.AST, scope: 'Scope')" {
+        :<b>def</b> CodeVisitor._visit_inside; <<#D3F9D8>>
         note right
-          <b>args</b>: self
-          <b>returns</b>: self.class_stack[-1] if self.class_stack else None
-          <b>decorators</b>: property
+          <b>args</b>: self, node, scope
         end note
-        :1 return;
+        :3 statements;
     }
     partition #D3F9D8 "method CodeVisitor.visit_FunctionDef(self, node: ast.FunctionDef)" {
         :<b>def</b> CodeVisitor.visit_FunctionDef; <<#D3F9D8>>
         note right
           <b>args</b>: self, node
         end note
-        :14 statements | 1 branch;
+        :7 statements | 1 branch;
         -[#6741D9,dashed]-> invokes;
-        :<b>CodeVisitor.extract_details</b>(node, node_type); <<#E5DBFF>>
+        :<b>CodeVisitor.extract_details</b>(node, 'method' if owner else 'function'); <<#E5DBFF>>
+        -[#6741D9,dashed]-> invokes;
+        :<b>CodeVisitor._visit_inside</b>(node, self.scope.in_function(qualname)); <<#E5DBFF>>
     }
     partition #D3F9D8 "method CodeVisitor.visit_ClassDef(self, node: ast.ClassDef)" {
         :<b>def</b> CodeVisitor.visit_ClassDef; <<#D3F9D8>>
         note right
           <b>args</b>: self, node
         end note
-        :8 statements;
+        :3 statements;
         -[#6741D9,dashed]-> invokes;
         :<b>CodeVisitor.extract_details</b>(node, 'class'); <<#E5DBFF>>
+        -[#6741D9,dashed]-> invokes;
+        :<b>CodeVisitor._visit_inside</b>(node, self.scope.in_class(qualname)); <<#E5DBFF>>
     }
-    partition #D3F9D8 "method CodeVisitor.visit_Assign(self, node: ast.Assign)" {
+    partition #D3F9D8 "method CodeVisitor.visit_Assign(self, node: Union[ast.Assign, ast.AnnAssign])" {
         :<b>def</b> CodeVisitor.visit_Assign; <<#D3F9D8>>
         note right
           <b>args</b>: self, node
         end note
-        :4 statements | 2 branches | 1 loop;
+        :5 statements | 1 branch;
+        -[#C92A2A,dotted]-> instantiates;
+        :new <b>Scope</b>(); <<#FFDEEB>>
         -[#1971C2]-> calls;
         :<b>_unparse</b>(value); <<#DBE4FF>>
     }
@@ -769,14 +714,22 @@ partition #FFF3BF "class CodeVisitor(ast.NodeVisitor)" {
           <b>returns</b>: {f'{node_type}_name': node.name, f'{node_type}_code': ast.unparse(node), f'{n...
         end note
         :3 statements | 1 return;
+        -[#1971C2]-> calls;
+        :<b>argument_names</b>(node.args); <<#DBE4FF>>
+        -[#1971C2]-> calls;
+        :<b>bound_names</b>(node_walk); <<#DBE4FF>>
+        -[#1971C2]-> calls;
+        :<b>return_values</b>(node_walk); <<#DBE4FF>>
     }
     partition #D3F9D8 "method CodeVisitor._class_fields(self, node: ast.ClassDef)" {
         :<b>def</b> CodeVisitor._class_fields; <<#D3F9D8>>
         note right
           <b>args</b>: self, node
-          <b>returns</b>: {'class_attributes': [target.attr for subnode in node.body if isinstance(subn...
+          <b>returns</b>: {'class_attributes': bound_names(node.body), 'class_methods': [subnode.name f...
         end note
         :1 return;
+        -[#1971C2]-> calls;
+        :<b>bound_names</b>(node.body); <<#DBE4FF>>
     }
     partition #D3F9D8 "method CodeVisitor._collect_method_attributes(self, node_walk: List[ast.AST])" {
         :<b>def</b> CodeVisitor._collect_method_attributes; <<#D3F9D8>>
@@ -810,18 +763,55 @@ partition #FFF3BF "class CodeVisitor(ast.NodeVisitor)" {
         end note
         :6 statements;
         -[#1971C2]-> calls;
+        :<b>methods_of</b>(class_details); <<#DBE4FF>>
+        -[#1971C2]-> calls;
         :<b>remove_docstring</b>(self.tree); <<#DBE4FF>>
+    }
+}
+partition #FFF3BF "class Scope(NamedTuple)" {
+    :<b>class</b> Scope; <<#FFF3BF>>
+    note right
+      <b>inherits</b>: NamedTuple
+    end note
+    :2 statements;
+    partition #D3F9D8 "method Scope.qualify(self, name: str, is_class: bool=False)" {
+        :<b>def</b> Scope.qualify; <<#D3F9D8>>
+        note right
+          <b>args</b>: self, name, is_class
+          <b>returns</b>: f'{self.owner}.{name}', f'{self.function}.{name}', name
+        end note
+        :2 branches | 3 returns;
+    }
+    partition #D3F9D8 "method Scope.in_function(self, qualname: str)" {
+        :<b>def</b> Scope.in_function; <<#D3F9D8>>
+        note right
+          <b>args</b>: self, qualname
+          <b>returns</b>: Scope(function=qualname)
+        end note
+        :1 return;
+        -[#C92A2A,dotted]-> instantiates;
+        :new <b>Scope</b>(); <<#FFDEEB>>
+    }
+    partition #D3F9D8 "method Scope.in_class(self, qualname: str)" {
+        :<b>def</b> Scope.in_class; <<#D3F9D8>>
+        note right
+          <b>args</b>: self, qualname
+          <b>returns</b>: Scope(owner=qualname)
+        end note
+        :1 return;
+        -[#C92A2A,dotted]-> instantiates;
+        :new <b>Scope</b>(); <<#FFDEEB>>
     }
 }
 partition #FFF3BF "class PlantUMLRenderer" {
     :<b>class</b> PlantUMLRenderer; <<#FFF3BF>>
     :1 statement;
-    partition #D3F9D8 "method PlantUMLRenderer.~__init~__(self, symbols: Optional[Dict[str, Set[str]..." {
+    partition #D3F9D8 "method PlantUMLRenderer.~__init~__(self, resolver: CallResolver, title: str='')" {
         :<b>def</b> PlantUMLRenderer.~__init~__; <<#D3F9D8>>
         note right
-          <b>args</b>: self, symbols, title
+          <b>args</b>: self, resolver, title
         end note
-        :8 statements;
+        :5 statements;
     }
     partition #D3F9D8 "method PlantUMLRenderer._escape(text: str)" {
         :<b>def</b> PlantUMLRenderer._escape; <<#D3F9D8>>
@@ -888,28 +878,18 @@ partition #FFF3BF "class PlantUMLRenderer" {
         -[#6741D9,dashed]-> invokes;
         :<b>PlantUMLRenderer.emit</b>('}'); <<#E5DBFF>>
     }
-    partition #D3F9D8 "method PlantUMLRenderer._classify_call(self, target: str)" {
-        :<b>def</b> PlantUMLRenderer._classify_call; <<#D3F9D8>>
-        note right
-          <b>args</b>: self, target
-          <b>returns</b>: ('method_call', qualified), ('new', target), ('call', target), ('method_call'...
-        end note
-        :2 statements | 6 branches | 6 returns;
-    }
     partition #D3F9D8 "method PlantUMLRenderer._render_calls(self, calls: List[Tuple[str, List[str]]])" {
         :<b>def</b> PlantUMLRenderer._render_calls; <<#D3F9D8>>
         note right
           <b>args</b>: self, calls
         end note
-        :9 statements | 1 branch | 1 loop;
-        -[#6741D9,dashed]-> invokes;
-        :<b>PlantUMLRenderer._classify_call</b>(target); <<#E5DBFF>>
+        :10 statements | 1 branch | 1 loop;
         -[#6741D9,dashed]-> invokes;
         :<b>PlantUMLRenderer._short</b>(', '.join(args)); <<#E5DBFF>>
         -[#6741D9,dashed]-> invokes;
         :<b>PlantUMLRenderer.emit</b>(f'{arrow} {verb};'); <<#E5DBFF>>
         -[#6741D9,dashed]-> invokes;
-        :<b>PlantUMLRenderer._activity</b>(f'{prefix}<b>{resolved}</b>({shown})', PUML_COLOR[kind]); <<#E5DBFF>>
+        :<b>PlantUMLRenderer._activity</b>(f'{prefix}<b>{resolved}</b>({shown})', color); <<#E5DBFF>>
     }
     partition #D3F9D8 "method PlantUMLRenderer.render_nodes(self, nodes: List[dict])" {
         :<b>def</b> PlantUMLRenderer.render_nodes; <<#D3F9D8>>
@@ -1136,22 +1116,62 @@ partition #FFF3BF "class PlantUMLRenderer" {
         :<b>PlantUMLRenderer._close_partition</b>(); <<#E5DBFF>>
     }
 }
+partition #FFF3BF "class CallResolver" {
+    :<b>class</b> CallResolver; <<#FFF3BF>>
+    partition #D3F9D8 "method CallResolver.~__init~__(self, functions: Dict[str, Dict], classes: Dic..." {
+        :<b>def</b> CallResolver.~__init~__; <<#D3F9D8>>
+        note right
+          <b>args</b>: self, functions, classes
+        end note
+        :3 statements;
+        -[#1971C2]-> calls;
+        :<b>methods_of</b>(class_info); <<#DBE4FF>>
+    }
+    partition #D3F9D8 "method CallResolver.kind(self, name: str)" {
+        :<b>def</b> CallResolver.kind; <<#D3F9D8>>
+        note right
+          <b>args</b>: self, name
+          <b>returns</b>: 'class', 'method', 'function', 'external'
+        end note
+        :3 branches | 4 returns;
+    }
+    partition #D3F9D8 "method CallResolver.owner_class(self, caller: str)" {
+        :<b>def</b> CallResolver.owner_class; <<#D3F9D8>>
+        note right
+          <b>args</b>: self, caller
+          <b>returns</b>: max(owners, key=len, default='')
+        end note
+        :1 statement | 1 return;
+    }
+    partition #D3F9D8 "method CallResolver.resolve(self, caller: str, target: str)" {
+        :<b>def</b> CallResolver.resolve; <<#D3F9D8>>
+        note right
+          <b>args</b>: self, caller, target
+          <b>returns</b>: ('method', qualified), ('function', candidate), (self.kind(target), target)
+        end note
+        :5 statements | 3 branches | 1 loop | 3 returns;
+        -[#6741D9,dashed]-> invokes;
+        :<b>CallResolver.owner_class</b>(caller); <<#E5DBFF>>
+        -[#6741D9,dashed]-> invokes;
+        :<b>CallResolver.kind</b>(target); <<#E5DBFF>>
+    }
+}
 partition #FFF3BF "class DatasetGenerator" {
     :<b>class</b> DatasetGenerator; <<#FFF3BF>>
     :1 statement;
-    partition #D3F9D8 "method DatasetGenerator.~__init~__(self, file_path: str, file_details: dict, ..." {
+    partition #D3F9D8 "method DatasetGenerator.~__init~__(self, file_details: dict, base_name: str, ..." {
         :<b>def</b> DatasetGenerator.~__init~__; <<#D3F9D8>>
         note right
-          <b>args</b>: self, file_path, file_details, base_name, questions, model_config, detailed
+          <b>args</b>: self, file_details, base_name, questions, model_config, detailed
         end note
         :12 statements;
     }
-    partition #D3F9D8 "method DatasetGenerator.format_response(self)" {
+    partition #D3F9D8 "method DatasetGenerator.format_response(self, documentation: Optional[str]=None)" {
         :<b>def</b> DatasetGenerator.format_response; <<#D3F9D8>>
         note right
-          <b>args</b>: self
+          <b>args</b>: self, documentation
         end note
-        :2 statements;
+        :5 statements | 1 branch;
     }
     partition #D3F9D8 "method DatasetGenerator._build_prompt(self, context: str, query: str, code_ob..." {
         :<b>def</b> DatasetGenerator._build_prompt; <<#D3F9D8>>
@@ -1185,19 +1205,39 @@ partition #FFF3BF "class DatasetGenerator" {
         end note
         :1 return;
     }
+    partition #D3F9D8 "method DatasetGenerator._prompt_budget(self)" {
+        :<b>def</b> DatasetGenerator._prompt_budget; <<#D3F9D8>>
+        note right
+          <b>args</b>: self
+          <b>returns</b>: max(1, min(int(0.7 * n_ctx), n_ctx - max_tokens)) if n_ctx else 0
+        end note
+        :3 statements | 1 return;
+    }
+    partition #D3F9D8 "method DatasetGenerator._fits_context(self, prompt: str)" {
+        :<b>def</b> DatasetGenerator._fits_context; <<#D3F9D8>>
+        note right
+          <b>args</b>: self, prompt
+          <b>returns</b>: (size <= budget, size)
+        end note
+        :2 statements | 1 return;
+        -[#6741D9,dashed]-> invokes;
+        :<b>DatasetGenerator._prompt_budget</b>(); <<#E5DBFF>>
+        -[#6741D9,dashed]-> invokes;
+        :<b>DatasetGenerator._token_count</b>(prompt); <<#E5DBFF>>
+    }
     partition #D3F9D8 "method DatasetGenerator.get_response_from_llm(self, query: str, context: str)" {
         :<b>def</b> DatasetGenerator.get_response_from_llm; <<#D3F9D8>>
         note right
           <b>args</b>: self, query, context
           <b>returns</b>: '', response
         end note
-        :21 statements | 2 branches | 1 loop | 1 try block | 2 returns;
-        -[#6741D9,dashed]-> invokes;
-        :<b>DatasetGenerator.get_info_string</b>(self.file_details['file_info'], 'file_summary'); <<#E5DBFF>>
+        :17 statements | 5 branches | 1 loop | 1 try block | 2 returns;
         -[#6741D9,dashed]-> invokes;
         :<b>DatasetGenerator._build_prompt</b>(context, query); <<#E5DBFF>>
         -[#6741D9,dashed]-> invokes;
-        :<b>DatasetGenerator._token_count</b>(prompt); <<#E5DBFF>>
+        :<b>DatasetGenerator._fits_context</b>(prompt); <<#E5DBFF>>
+        -[#6741D9,dashed]-> invokes;
+        :<b>DatasetGenerator._prompt_budget</b>(); <<#E5DBFF>>
         -[#6741D9,dashed]-> invokes;
         :<b>DatasetGenerator._clean_llm_response</b>(self._generate(prompt)); <<#E5DBFF>>
         -[#6741D9,dashed]-> invokes;
@@ -1214,16 +1254,6 @@ partition #FFF3BF "class DatasetGenerator" {
           <b>returns</b>: groups
         end note
         :6 statements | 1 branch | 1 loop | 1 return;
-    }
-    partition #D3F9D8 "method DatasetGenerator._fits_context(self, prompt: str)" {
-        :<b>def</b> DatasetGenerator._fits_context; <<#D3F9D8>>
-        note right
-          <b>args</b>: self, prompt
-          <b>returns</b>: not max_context or self._token_count(prompt) <= 0.7 * max_context
-        end note
-        :1 statement | 1 return;
-        -[#6741D9,dashed]-> invokes;
-        :<b>DatasetGenerator._token_count</b>(prompt); <<#E5DBFF>>
     }
     partition #D3F9D8 "method DatasetGenerator.get_detailed_response(self, context: str, response: str)" {
         :<b>def</b> DatasetGenerator.get_detailed_response; <<#D3F9D8>>
@@ -1247,7 +1277,7 @@ partition #FFF3BF "class DatasetGenerator" {
         note right
           <b>args</b>: self
         end note
-        :17 statements | 4 branches | 3 loops;
+        :15 statements | 3 branches | 3 loops;
         -[#6741D9,dashed]-> invokes;
         :<b>DatasetGenerator.format_response</b>(); <<#E5DBFF>>
     }
@@ -1262,29 +1292,20 @@ partition #FFF3BF "class DatasetGenerator" {
         -[#6741D9,dashed]-> invokes;
         :<b>DatasetGenerator.get_response_from_llm</b>(query, context); <<#E5DBFF>>
         -[#1971C2]-> calls;
-        :<b>get_unique_elements</b>(str(info.get(question_id, ''))); <<#DBE4FF>>
-    }
-    partition #D3F9D8 "method DatasetGenerator.get_info_string(info: dict, item_type: str)" {
-        :<b>def</b> DatasetGenerator.get_info_string; <<#D3F9D8>>
-        note right
-          <b>args</b>: info, item_type
-          <b>returns</b>: ', '.join((item.strip() for item in str(info.get(item_type, '')).split(',') i...
-          <b>decorators</b>: staticmethod
-        end note
-        :1 return;
+        :<b>unique_join</b>(info.get(question_id)); <<#DBE4FF>>
     }
     partition #D3F9D8 "method DatasetGenerator.process_question_type(self, question_type: str, quest..." {
         :<b>def</b> DatasetGenerator.process_question_type; <<#D3F9D8>>
         note right
           <b>args</b>: self, question_type, question_id, question_text
         end note
-        :17 statements | 4 branches | 3 loops;
+        :13 statements | 3 branches | 3 loops;
         -[#6741D9,dashed]-> invokes;
         :<b>DatasetGenerator.process_question</b>(question_id, query, context, info); <<#E5DBFF>>
-        -[#6741D9,dashed]-> invokes;
-        :<b>DatasetGenerator.get_info_string</b>(info, f'{question_type}_variables'); <<#E5DBFF>>
         -[#1971C2]-> calls;
-        :<b>get_unique_elements</b>(combined); <<#DBE4FF>>
+        :<b>methods_of</b>(class_info); <<#DBE4FF>>
+        -[#1971C2]-> calls;
+        :<b>unique_join</b>(info.get(f'{question_type}_variables')); <<#DBE4FF>>
     }
     partition #D3F9D8 "method DatasetGenerator.generate(self)" {
         :<b>def</b> DatasetGenerator.generate; <<#D3F9D8>>

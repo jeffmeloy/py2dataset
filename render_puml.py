@@ -7,25 +7,12 @@ depend on a Java install. This script only needs to run when you want images.
 
 Usage:
     python render_puml.py [options]
-
-Optional arguments:
-    --start <path>      Directory to scan for .puml files. Default: ./dataset/.
-    --format <fmt>      png or svg. Default: svg (smaller, scales, text is
-                        selectable; large activity diagrams exceed PNG limits).
-    --summary_only      Render only *.summary.puml. Default: False.
-    --full_only         Render only the full *.puml. Default: False.
-    --java <path>       java executable. Default: java on PATH, else the
-                        bundled Temurin JRE under ~/tools.
-    --jar <path>        plantuml.jar. Default: ~/tools/plantuml.jar.
-    --limit <px>        PLANTUML_LIMIT_SIZE. Default: 65536. Full diagrams of
-                        large modules are tens of thousands of pixels tall.
-    --quiet             Limit logging. Default: False.
-    --help, -h          Show this help and exit.
+    python render_puml.py --help    (lists every option)
 
 PlantUML renders in batches, so one JVM handles many files.
 """
 
-import os
+import argparse
 import shutil
 import subprocess
 import sys
@@ -66,6 +53,11 @@ def collect_puml(start: Path, summary_only: bool, full_only: bool) -> List[Path]
     return files
 
 
+def _mtime(path: Path) -> Optional[int]:
+    """Modification time of `path` in nanoseconds, or None if it is absent."""
+    return path.stat().st_mtime_ns if path.exists() else None
+
+
 def render(
     files: List[Path], java: str, jar: str, fmt: str, limit: int
 ) -> Dict[str, int]:
@@ -85,14 +77,18 @@ def render(
         logging.info(
             f"Rendering {index + 1}-{index + len(batch)} of {len(files)} to {fmt}"
         )
+        outputs = [path.with_suffix(f".{fmt}") for path in batch]
+        before = [_mtime(output) for output in outputs]
         result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode != 0:
             # PlantUML reports per-file errors but keeps going; count outputs.
             message = (result.stdout + result.stderr).strip()
             if message:
                 logging.warning(message[:2000])
-        for path in batch:
-            if path.with_suffix(f".{fmt}").exists():
+        # Written by this run, not merely present: a file left by an earlier
+        # run must not count as a success.
+        for path, output, old_mtime in zip(batch, outputs, before):
+            if _mtime(output) not in (None, old_mtime):
                 stats["ok"] += 1
             else:
                 stats["failed"] += 1
@@ -100,48 +96,53 @@ def render(
     return stats
 
 
+# (name, default, help). A bool default makes a flag; anything else takes a value.
+CLI_OPTIONS = (
+    ("start", "./dataset/", "Directory to scan for .puml files."),
+    (
+        "format",
+        "svg",
+        "png or svg. SVG is smaller, scales, keeps text selectable; large "
+        "activity diagrams exceed PNG limits.",
+    ),
+    ("summary_only", False, "Render only *.summary.puml."),
+    ("full_only", False, "Render only the full *.puml."),
+    ("java", "", "java executable. Default: java on PATH, else a JRE under ~/tools."),
+    ("jar", str(DEFAULT_JAR), "plantuml.jar."),
+    (
+        "limit",
+        "65536",
+        "PLANTUML_LIMIT_SIZE in pixels. Full diagrams of large modules are "
+        "tens of thousands of pixels tall.",
+    ),
+    ("quiet", False, "Limit logging."),
+)
+
+
 def parse_args(argv: List[str]) -> Dict:
-    """Parse CLI arguments (same --flag / --arg value / --arg=value forms as py2dataset)."""
-    params: Dict = {
-        "start": "./dataset/",
-        "format": "svg",
-        "java": "",
-        "jar": str(DEFAULT_JAR),
-        "limit": "65536",
-        "summary_only": False,
-        "full_only": False,
-        "quiet": False,
-    }
-    arg_string = " ".join(argv[1:])
-    for arg in list(params.keys()):
-        eq_token = f"--{arg}="
-        if eq_token in arg_string:
-            value = arg_string.split(eq_token, 1)[1].split(" --", 1)[0].strip('"')
-            params[arg] = (
-                value.lower() in ("true", "1", "yes", "t", "y")
-                if isinstance(params[arg], bool)
-                else value
+    """Parse CLI arguments. A path may span several words (unquoted spaces)."""
+    parser = argparse.ArgumentParser(
+        description="Render py2dataset's .puml diagrams to PNG or SVG.",
+        allow_abbrev=False,
+    )
+    for name, default, help_text in CLI_OPTIONS:
+        if isinstance(default, bool):
+            parser.add_argument(f"--{name}", action="store_true", help=help_text)
+        else:
+            parser.add_argument(
+                f"--{name}",
+                nargs="+",
+                default=[default],
+                metavar="VALUE",
+                help=f"{help_text} Default: {default}" if default else help_text,
             )
-            continue
-        space_token = f"--{arg} "
-        if space_token in arg_string:
-            if isinstance(params[arg], bool):
-                params[arg] = True
-            else:
-                params[arg] = (
-                    arg_string.split(space_token, 1)[1].split(" --", 1)[0].strip('"')
-                )
-        elif arg_string.endswith(f"--{arg}") or f" --{arg} " in f" {arg_string} ":
-            if isinstance(params[arg], bool):
-                params[arg] = True
-    return params
+    return {
+        name: " ".join(value).strip('"') if isinstance(value, list) else value
+        for name, value in vars(parser.parse_args(argv[1:])).items()
+    }
 
 
 def main() -> None:
-    if "-h" in sys.argv or "--help" in sys.argv:
-        print(__doc__)
-        sys.exit(0)
-
     params = parse_args(sys.argv)
     if params["quiet"]:
         logging.getLogger().setLevel(logging.WARNING)

@@ -7,7 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-SAMPLE = r'''
+SAMPLE = r"""
 X: int = 1
 Y = 2
 
@@ -54,7 +54,7 @@ def merge(a, b, /, c, *rest, key=None, **extra):
 
 if __name__ == "__main__":
     merge({}, {}, 1)
-'''
+"""
 
 
 @pytest.fixture

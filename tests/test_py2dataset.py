@@ -141,7 +141,9 @@ def test_over_budget_prompt_is_reported_and_output_stays_wrapped(
 def test_generation_error_and_empty_answer_are_reported(details, questions_path):
     for reply in (RuntimeError("boom"), "   "):
         fresh = json.loads(json.dumps(details))
-        generator, _ = generate(fresh, questions_path, make_model_config(FakeLLM(reply)))
+        generator, _ = generate(
+            fresh, questions_path, make_model_config(FakeLLM(reply))
+        )
         assert generator.llm_error
 
 
@@ -266,26 +268,46 @@ def test_cli_keeps_an_unquoted_path_with_spaces():
     assert params["start"] == "C:\\My Repo" and params["quiet"] is True
 
 
-@KNOWN_BUG
 def test_cli_rejects_an_unknown_flag():
     with pytest.raises(SystemExit):
         parse("--start", "repo", "--use-llm")
 
 
-@KNOWN_BUG
 def test_cli_boolean_takes_an_explicit_false():
     assert parse("--use_llm", "false")["use_llm"] is False
 
 
-@KNOWN_BUG
 def test_cli_value_may_contain_a_flag_lookalike():
     params = parse("--start", "my --quiet dir")
     assert params["start"] == "my --quiet dir" and params["quiet"] is False
 
 
-@KNOWN_BUG
 def test_clone_directory_keeps_the_full_repository_name():
     name = p.repo_name_from_url
     assert name("https://github.com/QuantEcon/QuantEcon.py") == "QuantEcon.py"
     assert name("https://github.com/socketio/socket.io/") == "socket.io"
     assert name("https://github.com/a/b.git") == "b"
+
+
+# --- render_puml ------------------------------------------------------------
+
+
+def test_render_does_not_count_a_stale_output_as_success(tmp_path):
+    import sys
+
+    import render_puml
+
+    source = tmp_path / "a.puml"
+    source.write_text("@startuml\n@enduml\n", encoding="utf-8")
+    (tmp_path / "a.svg").write_text("left by an earlier run", encoding="utf-8")
+    # The Python interpreter stands in for a java that fails to render.
+    stats = render_puml.render([source], sys.executable, "missing.jar", "svg", 100)
+    assert stats == {"ok": 0, "failed": 1}
+
+
+def test_render_puml_cli_rejects_an_unknown_flag():
+    import render_puml
+
+    assert render_puml.parse_args(["x", "--start", "My", "Dir"])["start"] == "My Dir"
+    with pytest.raises(SystemExit):
+        render_puml.parse_args(["x", "--bogus"])

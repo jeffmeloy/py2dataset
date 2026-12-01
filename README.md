@@ -52,12 +52,12 @@ python py2dataset.py <optional arguments>
 | `--detailed` | Additionally document each individual code object; requires `--use_llm` | False |
 | `--html` | Also write HTML versions of the JSON datasets | False |
 | `--render` | Also render every `.puml` to `.svg` (needs Java) | False |
-| `--skip_regen` | Skip files whose source hash is unchanged (a hash is recorded only after a successful run) | False |
+| `--skip_regen` | Skip files whose source and settings (questions, `--use_llm`, `--detailed`, model config) are unchanged since their last successful run | False |
 | `--I` | Interactive mode — prompts for each value | False |
 | `--version` | Print version and exit | |
 | `--help`, `-h` | Show help and exit | |
 
-Running with no arguments prints the help text.
+Running with no arguments prints the help text. Unknown options are an error, a flag also accepts an explicit value (`--use_llm=false`), and `--start` must be an existing directory or a GitHub URL.
 
 Analyze any installed package, no model required:
 
@@ -79,18 +79,18 @@ python py2dataset.py --start . --output_dir ./dataset/ --use_llm --single_proces
 
 ### Language model
 
-`py2dataset_model_config.yaml` defines the prompts and inference settings. The system prompt carries the Python source; the instruction prompt carries the AST-derived code objects and the `file_purpose` question.
+`py2dataset_model_config.yaml` defines the prompts and inference settings, and is required with `--use_llm`. The system prompt carries the Python source; the instruction prompt carries the AST-derived code objects and the `file_purpose` question.
 
 A relative `model_path` resolves against the config file's own directory, so `models/foo.gguf` means what it looks like regardless of the working directory.
 
-**Context length management.** Prompts must fit within 70% of `context_length`, leaving room for generation. When a file is too large, py2dataset degrades through progressively smaller context rather than truncating — truncated source produces confidently wrong documentation:
+**Context length management.** Prompts must fit within 70% of `n_ctx`, and within `n_ctx - max_tokens`, leaving room for generation. When a file is too large, py2dataset degrades through progressively smaller context rather than truncating — truncated source produces confidently wrong documentation:
 
 1. Full source code
 2. Simplified code (docstrings removed)
 3. File summary (dependencies, definitions, calls, returns)
 4. No source context — code objects only
 
-Most files clear the first tier comfortably; in a representative 91-file library only 2 files fell past it. If a file needs more, the log reports the `context_length` that would fit it.
+Most files clear the first tier comfortably; in a representative 91-file library only 2 files fell past it. A file that fits no tier, or whose generation fails or comes back empty, keeps its structural outputs, is listed in `report.json`, and is retried by the next `--skip_regen` run.
 
 ## Output
 
@@ -105,7 +105,7 @@ Per Python file:
 | `<name>.py.summary.puml` | Activity diagram, structure only |
 | `<name>.py.entire_code_graph.png` | Call graph |
 | `<name>.py.entire_code_graph.summary.png` | Call graph, internal calls only |
-| `<name>.py.instruct.json.sha1` | Source hash, for `--skip_regen` |
+| `<name>.py.instruct.json.sha1` | Hash of the source and run settings, for `--skip_regen` |
 | `<name>.py.svg` / `<name>.py.summary.svg` | Rendered diagrams (requires `--render`) |
 
 Composite datasets, combined across all files:
@@ -116,7 +116,7 @@ Composite datasets, combined across all files:
 | `document_code.json` | Document/code pairs (requires `--use_llm`) |
 | `sharegpt.json` | System/human/gpt conversations (requires `--use_llm`) |
 | `code_details.yaml` | Concatenated per-file code summaries |
-| `report.json` | Files that failed and at which stage (written when any did, removed again by a clean run) |
+| `report.json` | Files that failed and at which stage, including files the model could not document (written when any did, removed again by a clean run) |
 | `*.html` | HTML views of the JSON datasets (requires `--html`) |
 
 `document_code.json` and `sharegpt.json` are built from the `file_purpose` answers, so both are empty without `--use_llm`.
@@ -198,6 +198,13 @@ python consolidate_outputs.py --root ./algs/ --output_dir ./consolidated/
 
 Each record carries `library`, `path`, `sha1`, `source`, `code`, `doc`, `dependencies`, `constants`, `functions`, `classes` (each with its `methods`) and `call_graph`. Outputs that versions before 3.0 wrote in the Windows locale encoding are decoded as such, and files that were cut off mid-write are rebuilt from the `.instruct.json` beside them with the structure re-derived by the analyser; `source` records which path produced each record. `manifest.json` summarises every library, including how many records were recovered.
 
+## Tests
+
+```bash
+pip install pytest
+python -m pytest tests
+```
+
 ## Requirements
 
 - Python >= 3.10
@@ -211,10 +218,12 @@ Each record carries `library`, `path`, `sha1`, `source`, `code`, `doc`, `depende
 
 ## Documentation
 
-py2dataset documents itself. The `./example_datasets` directory holds its output run against its own source:
+py2dataset documents itself:
 
 ```bash
 python py2dataset.py --start . --use_llm --detailed --render
 ```
+
+The `./example_datasets` directory holds output from a run of this kind made before the 3.0 single-module rewrite, so it describes the older multi-file layout; regenerate it with the command above to refresh it.
 
 For the current API, read `py2dataset.py` — every public function carries a docstring, and `py2dataset.summary.puml` is the structural map of the whole module.

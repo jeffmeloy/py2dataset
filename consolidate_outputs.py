@@ -34,21 +34,10 @@ records which path produced each record:
 
 Usage:
     python consolidate_outputs.py [options]
-
-Optional arguments:
-    --root <path>            Output tree to consolidate; each top-level
-                             directory is one library. Default: ./algs/
-    --output_dir <path>      Where <library>.jsonl.gz and manifest.json go.
-                             Default: ./consolidated/
-    --questions_pathname <path>
-                             Questions file, used to recognise the documentation
-                             row. Default: ./py2dataset_questions.json
-    --libs <a,b,c>           Only these libraries. Default: all.
-    --workers <n>            Libraries processed in parallel. Default: CPU count.
-    --quiet                  Limit logging. Default: False.
-    --help, -h               Show this help and exit.
+    python consolidate_outputs.py --help    (lists every option)
 """
 
+import argparse
 import ast
 import gzip
 import hashlib
@@ -389,39 +378,46 @@ def consolidate_library(
 # ============================================================
 
 
+# (name, default, help). A bool default makes a flag; anything else takes a value.
+CLI_OPTIONS = (
+    (
+        "root",
+        "./algs/",
+        "Output tree to consolidate; each top-level directory is one library.",
+    ),
+    ("output_dir", "./consolidated/", "Where <library>.jsonl.gz and manifest.json go."),
+    (
+        "questions_pathname",
+        "./py2dataset_questions.json",
+        "Questions file, used to recognise the documentation row.",
+    ),
+    ("libs", "", "Comma-separated libraries to process. Default: all."),
+    ("workers", "", "Libraries processed in parallel. Default: CPU count."),
+    ("quiet", False, "Limit logging."),
+)
+
+
 def parse_args(argv: List[str]) -> Dict:
-    """Parse CLI arguments (same --flag / --arg value / --arg=value forms as py2dataset)."""
-    params: Dict = {
-        "root": "./algs/",
-        "output_dir": "./consolidated/",
-        "questions_pathname": "./py2dataset_questions.json",
-        "libs": "",
-        "workers": "",
-        "quiet": False,
-    }
-    arg_string = " ".join(argv[1:])
-    for arg in list(params.keys()):
-        eq_token = f"--{arg}="
-        if eq_token in arg_string:
-            value = arg_string.split(eq_token, 1)[1].split(" --", 1)[0].strip('"')
-            params[arg] = (
-                value.lower() in ("true", "1", "yes", "t", "y")
-                if isinstance(params[arg], bool)
-                else value
+    """Parse CLI arguments. A path may span several words (unquoted spaces)."""
+    parser = argparse.ArgumentParser(
+        description="Fold a py2dataset output tree into one JSONL per library.",
+        allow_abbrev=False,
+    )
+    for name, default, help_text in CLI_OPTIONS:
+        if isinstance(default, bool):
+            parser.add_argument(f"--{name}", action="store_true", help=help_text)
+        else:
+            parser.add_argument(
+                f"--{name}",
+                nargs="+",
+                default=[default],
+                metavar="VALUE",
+                help=f"{help_text} Default: {default}" if default else help_text,
             )
-            continue
-        space_token = f"--{arg} "
-        if space_token in arg_string:
-            if isinstance(params[arg], bool):
-                params[arg] = True
-            else:
-                params[arg] = (
-                    arg_string.split(space_token, 1)[1].split(" --", 1)[0].strip('"')
-                )
-        elif arg_string.endswith(f"--{arg}") or f" --{arg} " in f" {arg_string} ":
-            if isinstance(params[arg], bool):
-                params[arg] = True
-    return params
+    return {
+        name: " ".join(value).strip('"') if isinstance(value, list) else value
+        for name, value in vars(parser.parse_args(argv[1:])).items()
+    }
 
 
 def purpose_prefix_from(questions_pathname: str) -> str:
@@ -451,10 +447,6 @@ def _log_library(stats: Dict) -> None:
 
 
 def main() -> None:
-    if "-h" in sys.argv or "--help" in sys.argv:
-        print(__doc__)
-        sys.exit(0)
-
     params = parse_args(sys.argv)
     if params["quiet"]:
         logging.getLogger().setLevel(logging.WARNING)
@@ -498,7 +490,11 @@ def main() -> None:
         with ProcessPoolExecutor(max_workers=workers) as pool:
             futures = {
                 pool.submit(
-                    consolidate_library, str(root), library, str(output_dir), purpose_prefix
+                    consolidate_library,
+                    str(root),
+                    library,
+                    str(output_dir),
+                    purpose_prefix,
                 ): library
                 for library in libraries
             }
