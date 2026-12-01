@@ -21,7 +21,7 @@ partition #F1F3F5 "Imports and Globals" {
     :DEFAULT_JAR = DEFAULT_TOOLS / 'plantuml.jar';
     :BATCH_SIZE = 40;
     :logging.basicConfig(level=logging.INFO, format='%(message)s');
-    :CLI_OPTIONS = (('start', './dataset/', 'Directory to scan for .puml files.'),\n('format', 'png', 'png or svg. Use svg for the detailed diagram of a large\nmodule: a PNG is cut off at --limit pixels.'), ('summary_only', False, 'Render\nonly *.summary.puml.'), ('detailed_only', False, 'Render only\n*.detailed.puml.'), ('java', '', 'java executable. Default: java on PATH, else a\nJRE under ~/tools.'), ('jar', str(DEFAULT_JAR), 'plantuml.jar.'), ('limit',\n'65536', 'PLANTUML_LIMIT_SIZE in pixels. Full diagrams of large modules are tens\nof thousands of pixels tall.'), ('quiet', False, 'Limit logging.'));
+    :CLI_OPTIONS = (('start', './dataset/', 'Directory to scan for .puml files.'),\n('format', 'auto', 'auto, png or svg. auto renders summary diagrams to PNG and\ndetailed diagrams to SVG, since a PNG is cut off at ~--limit pixels.'),\n('summary_only', False, 'Render only *.summary.puml.'), ('detailed_only', False,\n'Render only *.detailed.puml.'), ('java', '', 'java executable. Default: java on\nPATH, else a JRE under ~/tools.'), ('jar', str(DEFAULT_JAR), 'plantuml.jar.'),\n('limit', '65536', 'PLANTUML_LIMIT_SIZE in pixels. Full diagrams of large\nmodules are tens of thousands of pixels tall.'), ('quiet', False, 'Limit\nlogging.'));
 }
 partition #FFE8CC "Module Body" {
     if (~__name~__ == '~__main~__') then (yes)
@@ -39,20 +39,20 @@ partition #D0EBFF "function main()" {
         :logging.getLogger().setLevel(logging.WARNING);
     endif
     :fmt = params['format'].lower().lstrip('.');
-    if (fmt not in ('png', 'svg')) then (yes)
-        :logging.error(f'--format must be png or svg, got: {fmt}');
+    if (fmt not in ('auto', 'png', 'svg')) then (yes)
+        :logging.error(f'~--format must be auto, png or svg, got: {fmt}');
         :sys.exit(1);
     endif
     :java = find_java(params['java']);
     -[#1971C2]-> calls;
     :<b>find_java</b>(params['java']); <<#DBE4FF>>
     if (not java) then (yes)
-        :logging.error(f'No java found. Install a JRE, or pass --java <path>.\n Portable\noption: unzip Temurin from https://adoptium.net into {DEFAULT_TOOLS}');
+        :logging.error(f'No java found. Install a JRE, or pass ~--java <path>.\n Portable\noption: unzip Temurin from https:~//adoptium.net into {DEFAULT_TOOLS}');
         :sys.exit(1);
     endif
     :jar = params['jar'];
     if (not Path(jar).is_file()) then (yes)
-        :logging.error(f'plantuml.jar not found at: {jar}\n Download it from\nhttps://github.com/plantuml/plantuml/releases or pass --jar <path>.');
+        :logging.error(f'plantuml.jar not found at: {jar}\n Download it from\nhttps:~//github.com/plantuml/plantuml/releases or pass ~--jar <path>.');
         :sys.exit(1);
     endif
     :start = Path(params['start']);
@@ -72,7 +72,7 @@ partition #D0EBFF "function main()" {
     :stats = render(files, java, jar, fmt, int(params['limit']));
     -[#1971C2]-> calls;
     :<b>render</b>(files, java, jar, fmt, int(params['limit'])); <<#DBE4FF>>
-    :logging.info(f'Rendered {stats['ok']} diagrams ({stats['failed']} failed) to\n{fmt}');
+    :logging.info(f'Rendered {stats['ok']} diagrams ({stats['failed']} failed)');
     :sys.exit(1 if stats['failed'] else 0);
 }
 partition #D0EBFF "function parse_args(argv: List[str])" {
@@ -84,9 +84,9 @@ partition #D0EBFF "function parse_args(argv: List[str])" {
     :parser = argparse.ArgumentParser(description='Render py2dataset's .puml diagrams\nto PNG or SVG.', allow_abbrev=False);
     while (for (name, default, help_text) in CLI_OPTIONS) is (each)
         if (isinstance(default, bool)) then (yes)
-            :parser.add_argument(f'--{name}', action='store_true', help=help_text);
+            :parser.add_argument(f'~--{name}', action='store_true', help=help_text);
         else (no)
-            :parser.add_argument(f'--{name}', nargs='+', default=[default], metavar='VALUE',\nhelp=f'{help_text} Default: {default}' if default else help_text);
+            :parser.add_argument(f'~--{name}', nargs='+', default=[default], metavar='VALUE',\nhelp=f'{help_text} Default: {default}' if default else help_text);
         endif
     endwhile (done)
     :<b>return</b> {name: ' '.join(value).strip(''') if isinstance(value, list) else value for\nname, value in vars(parser.parse_args(argv[1:])).items()}; <<#B2F2BB>>
@@ -132,31 +132,47 @@ partition #D0EBFF "function render(files: List[Path], java: str, jar: str, fmt: 
       <b>args</b>: files, java, jar, fmt, limit
       <b>returns</b>: stats
     end note
+    if (fmt == 'auto') then (yes)
+        :groups = {'png': [], 'svg': []};
+        while (for path in files) is (each)
+            :is_summary = path.name.endswith('.summary.puml');
+            :groups['png' if is_summary else 'svg'].append(path);
+        endwhile (done)
+    else (no)
+        :groups = {fmt: files};
+    endif
     :stats = {'ok': 0, 'failed': 0};
-    while (for index in range(0, len(files), BATCH_SIZE)) is (each)
-        :batch = files[index:index + BATCH_SIZE];
-        :command = [java, f'-DPLANTUML_LIMIT_SIZE={limit}', '-Xmx2g', '-jar', jar,\nf'-t{fmt}', *[str(path) for path in batch]];
-        :logging.info(f'Rendering {index + 1}-{index + len(batch)} of {len(files)} to\n{fmt}');
-        :outputs = [path.with_suffix(f'.{fmt}') for path in batch];
-        :before = [_mtime(output) for output in outputs];
-        -[#1971C2]-> calls;
-        :<b>_mtime</b>(output); <<#DBE4FF>>
-        :result = subprocess.run(command, capture_output=True, text=True);
-        if (result.returncode != 0) then (yes)
-            :message = (result.stdout + result.stderr).strip();
-            if (message) then (yes)
-                :logging.warning(message[:2000]);
-            endif
-        endif
-        while (for (path, output, old_mtime) in zip(batch, outputs, before)) is (each)
+    while (for (fmt, group) in groups.items()) is (each)
+        while (for index in range(0, len(group), BATCH_SIZE)) is (each)
+            :batch = group[index:index + BATCH_SIZE];
+            :command = [java, f'-DPLANTUML_LIMIT_SIZE={limit}', '-Xmx2g', '-jar', jar,\nf'-t{fmt}', *[str(path) for path in batch]];
+            :logging.info(f'Rendering {index + 1}-{index + len(batch)} of {len(group)} to\n{fmt}');
+            :outputs = [path.with_suffix(f'.{fmt}') for path in batch];
+            :before = [_mtime(output) for output in outputs];
             -[#1971C2]-> calls;
             :<b>_mtime</b>(output); <<#DBE4FF>>
-            if (_mtime(output) not in (None, old_mtime)) then (yes)
-                :stats['ok'] += 1;
-            else (no)
-                :stats['failed'] += 1;
-                :logging.warning(f'No output produced for {path}');
+            :result = subprocess.run(command, capture_output=True, text=True);
+            if (result.returncode != 0) then (yes)
+                :message = (result.stdout + result.stderr).strip();
+                if (message) then (yes)
+                    :logging.warning(message[:2000]);
+                endif
             endif
+            while (for (path, output, old_mtime) in zip(batch, outputs, before)) is (each)
+                -[#1971C2]-> calls;
+                :<b>_mtime</b>(output); <<#DBE4FF>>
+                if (_mtime(output) not in (None, old_mtime)) then (yes)
+                    :stats['ok'] += 1;
+                    if (fmt == 'svg') then (yes)
+                        :_add_background(output);
+                        -[#1971C2]-> calls;
+                        :<b>_add_background</b>(output); <<#DBE4FF>>
+                    endif
+                else (no)
+                    :stats['failed'] += 1;
+                    :logging.warning(f'No output produced for {path}');
+                endif
+            endwhile (done)
         endwhile (done)
     endwhile (done)
     :<b>return</b> stats; <<#B2F2BB>>
@@ -168,6 +184,20 @@ partition #D0EBFF "function _mtime(path: Path)" {
       <b>returns</b>: path.stat().st_mtime_ns if path.exists() else None
     end note
     :<b>return</b> path.stat().st_mtime_ns if path.exists() else None; <<#B2F2BB>>
+}
+partition #D0EBFF "function _add_background(svg: Path)" {
+    :<b>def</b> _add_background; <<#D0EBFF>>
+    note right
+      <b>args</b>: svg
+      <b>returns</b>: None
+    end note
+    :text = svg.read_text(encoding='utf-8');
+    if ('<rect id='background'' in text) then (yes)
+        :<b>return</b>; <<#B2F2BB>>
+    endif
+    :opening_end = text.find('>', text.find('<svg')) + 1;
+    :rect = '<rect id='background' width='100%' height='100%' fill='#FFFFFF'/>';
+    :svg.write_text(text[:opening_end] + rect + text[opening_end:], encoding='utf-8');
 }
 stop
 @enduml

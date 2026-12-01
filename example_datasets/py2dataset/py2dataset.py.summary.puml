@@ -13,7 +13,7 @@ partition #FFE8CC "Entry point" {
     if (~__name~__ == '~__main~__') then (yes)
         partition #D0EBFF "main" {
             :<b>main</b>(); <<#DBE4FF>>
-            :<b>parse_args</b>(sys.argv if len(sys.argv) > 1 else [sys.argv[0], '--help']); <<#DBE4FF>>
+            :<b>parse_args</b>(sys.argv if len(sys.argv) > 1 else [sys.argv[0], '~--help']); <<#DBE4FF>>
             if (params.pop('I')) then (yes)
                 while (for (arg, value) in params.items()) is (each)
                     if (answer) then (yes)
@@ -21,7 +21,7 @@ partition #FFE8CC "Entry point" {
                     endif
                 endwhile (done)
             endif
-            if (params['start'].startswith('https://github.com/')) then (yes)
+            if (params['start'].startswith('https:~//github.com/')) then (yes)
                 partition #D0EBFF "clone_github_repo" {
                     :<b>clone_github_repo</b>(params['start']); <<#DBE4FF>>
                     :<b>repo_name_from_url</b>(url); <<#DBE4FF>>
@@ -46,13 +46,20 @@ partition #FFE8CC "Entry point" {
                             partition #D0EBFF "get_python_file_details" {
                                 :<b>get_python_file_details</b>(pathname); <<#DBE4FF>>
                                 :new <b>CodeVisitor</b>(code, tree); <<#FFDEEB>>
-                                :<b>get_code_graph</b>(file_summary, file_ast, CallResolver(visitor.functions, visitor.classes)); <<#DBE4FF>>
-                                :new <b>CallResolver</b>(visitor.functions, visitor.classes); <<#FFDEEB>>
+                                :<b>CodeVisitor.analyze</b>(); <<#E5DBFF>>
+                                :<b>get_code_graph</b>(file_summary, file_ast, CallResolver(visitor.functions, visitor.classes, visi...); <<#DBE4FF>>
+                                :new <b>CallResolver</b>(visitor.functions, visitor.classes, visitor.assigned_calls); <<#FFDEEB>>
                             }
                             if (params['model_config'] is None and params['use_llm']) then (yes)
                                 :<b>get_model</b>(params['model_config_pathname']); <<#DBE4FF>>
                             endif
                             :new <b>DatasetGenerator</b>(file_details, params['relative_path'].as_posix(), params['questions'], params...); <<#FFDEEB>>
+                            partition #D3F9D8 "DatasetGenerator.generate" {
+                                :<b>DatasetGenerator.generate</b>(); <<#E5DBFF>>
+                                while (for question in ordered) is (each)
+                                    :<b>DatasetGenerator.process_question_type</b>(question['type'], question['id'], question['text']); <<#E5DBFF>>
+                                endwhile (done)
+                            }
                             partition #D0EBFF "save_python_data" {
                                 :<b>save_python_data</b>(file_details, instruct_data, params['relative_path'], params['output_dir'], p...); <<#DBE4FF>>
                                 if (instruct) then (yes)

@@ -45,7 +45,7 @@ partition #F1F3F5 "Imports and Globals" {
     :_SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef);
     :_TRY_NODES = tuple({ast.Try, getattr(ast, 'TryStar', ast.Try)});
     :FLOW_DEPTH = 4;
-    :CLI_OPTIONS = (('start', '.', 'Starting directory, or a GitHub repository\nURL.'), ('output_dir', './dataset/', 'Directory to write output files.'),\n('questions_pathname', f'./{QUESTIONS_FILE}', 'Questions JSON file.'),\n('model_config_pathname', f'./{MODEL_CONFIG_FILE}', 'Model config YAML file.'),\n('use_llm', False, 'Use a language model to document each file's purpose.'),\n('quiet', False, 'Limit logging.'), ('single_process', False, 'Process every\nfile in one process: faster, but the model stays resident. Otherwise each file\ngets its own process with --use_llm.'), ('detailed', False, 'Also document each\ncode object; requires --use_llm.'), ('instruct', False, 'Write the\ninstruction/input/output rows: <name>.py.instruct.json per file and the combined\ninstruct.json.'), ('document_code', False, 'Write document_code.json\n(document/code pairs).'), ('sharegpt', True, 'Write sharegpt.json\n(system/human/gpt conversations). On by default; --sharegpt=false turns it\noff.'), ('html', False, 'Also write HTML versions of the JSON datasets.'),\n('skip_regen', False, 'Skip files whose source and settings are unchanged.'),\n('render', False, 'Also render every .puml to .png via render_puml.py (needs\nJava and plantuml.jar; skipped with a warning if either is missing).'), ('I',\nFalse, 'Interactive mode: prompt for each value.'));
+    :CLI_OPTIONS = (('start', '.', 'Starting directory, or a GitHub repository\nURL.'), ('output_dir', './dataset/', 'Directory to write output files.'),\n('questions_pathname', f'./{QUESTIONS_FILE}', 'Questions JSON file.'),\n('model_config_pathname', f'./{MODEL_CONFIG_FILE}', 'Model config YAML file.'),\n('use_llm', False, 'Use a language model to document each file's purpose.'),\n('quiet', False, 'Limit logging.'), ('single_process', False, 'Process every\nfile in one process: faster, but the model stays resident. Otherwise each file\ngets its own process with ~--use_llm.'), ('detailed', False, 'Also document each\ncode object; requires ~--use_llm.'), ('instruct', False, 'Write the\ninstruction/input/output rows: <name>.py.instruct.json per file and the combined\ninstruct.json.'), ('document_code', False, 'Write document_code.json\n(document/code pairs).'), ('sharegpt', True, 'Write sharegpt.json\n(system/human/gpt conversations). On by default; ~--sharegpt=false turns it\noff.'), ('html', False, 'Also write HTML versions of the JSON datasets.'),\n('skip_regen', False, 'Skip files whose source and settings are unchanged.'),\n('render', False, 'Also render summary diagrams to .png and detailed diagrams to\n.svg via render_puml.py (needs Java and plantuml.jar; skipped with a warning if\neither is missing).'), ('I', False, 'Interactive mode: prompt for each value.'));
 }
 partition #FFE8CC "Module Body" {
     if (~__name~__ == '~__main~__') then (yes)
@@ -56,9 +56,9 @@ partition #FFE8CC "Module Body" {
 }
 partition #D0EBFF "function main()" {
     :<b>def</b> main; <<#D0EBFF>>
-    :params = parse_args(sys.argv if len(sys.argv) > 1 else [sys.argv[0], '--help']);
+    :params = parse_args(sys.argv if len(sys.argv) > 1 else [sys.argv[0], '~--help']);
     -[#1971C2]-> calls;
-    :<b>parse_args</b>(sys.argv if len(sys.argv) > 1 else [sys.argv[0], '--help']); <<#DBE4FF>>
+    :<b>parse_args</b>(sys.argv if len(sys.argv) > 1 else [sys.argv[0], '~--help']); <<#DBE4FF>>
     if (params.pop('I')) then (yes)
         :print('Interactive mode, enter new values or press enter to keep.');
         while (for (arg, value) in params.items()) is (each)
@@ -76,7 +76,7 @@ partition #D0EBFF "function main()" {
             :print(f'{arg}: {params[arg]}');
         endwhile (done)
     endif
-    if (params['start'].startswith('https://github.com/')) then (yes)
+    if (params['start'].startswith('https:~//github.com/')) then (yes)
         :params['start'] = clone_github_repo(params['start']);
         -[#1971C2]-> calls;
         :<b>clone_github_repo</b>(params['start']); <<#DBE4FF>>
@@ -86,7 +86,7 @@ partition #D0EBFF "function main()" {
     endif
     switch (try)
     case (try body)
-        :py2dataset(**params);
+        :py2dataset(~**params);
         -[#1971C2]-> calls;
         :<b>py2dataset</b>(); <<#DBE4FF>>
     case (except RuntimeError as e)
@@ -139,6 +139,8 @@ partition #D0EBFF "function process_single_python_file(params: Dict)" {
         -[#C92A2A,dotted]-> instantiates;
         :new <b>DatasetGenerator</b>(file_details, params['relative_path'].as_posix(), params['questions'], params...); <<#FFDEEB>>
         :instruct_data = generator.generate();
+        -[#6741D9,dashed]-> invokes;
+        :<b>DatasetGenerator.generate</b>(); <<#E5DBFF>>
         if (not instruct_data) then (yes)
             :<b>return</b> {'file': pathname, 'stage': 'generate', 'error': 'no instruct data'}; <<#B2F2BB>>
         endif
@@ -184,14 +186,16 @@ partition #D0EBFF "function get_python_file_details(file_path: str)" {
     -[#C92A2A,dotted]-> instantiates;
     :new <b>CodeVisitor</b>(code, tree); <<#FFDEEB>>
     :visitor.analyze();
+    -[#6741D9,dashed]-> invokes;
+    :<b>CodeVisitor.analyze</b>(); <<#E5DBFF>>
     :file_details = {'file_info': visitor.file_info, 'functions': visitor.functions,\n'classes': visitor.classes};
     :file_summary = file_details['file_info']['file_summary'];
     :file_ast = file_details['file_info']['file_ast'];
-    :entire_code_graph, control_flow_structure, plant_uml, plant_uml_summary, flow =\nget_code_graph(file_summary, file_ast, CallResolver(visitor.functions,\nvisitor.classes), title=Path(file_path).name);
+    :entire_code_graph, control_flow_structure, plant_uml, plant_uml_summary, flow =\nget_code_graph(file_summary, file_ast, CallResolver(visitor.functions,\nvisitor.classes, visitor.assigned_calls), title=Path(file_path).name);
     -[#1971C2]-> calls;
-    :<b>get_code_graph</b>(file_summary, file_ast, CallResolver(visitor.functions, visitor.classes)); <<#DBE4FF>>
+    :<b>get_code_graph</b>(file_summary, file_ast, CallResolver(visitor.functions, visitor.classes, visi...); <<#DBE4FF>>
     -[#C92A2A,dotted]-> instantiates;
-    :new <b>CallResolver</b>(visitor.functions, visitor.classes); <<#FFDEEB>>
+    :new <b>CallResolver</b>(visitor.functions, visitor.classes, visitor.assigned_calls); <<#FFDEEB>>
     :file_details['file_info']['entire_code_graph'] = entire_code_graph;
     :file_details['file_info']['control_flow_structure'] = control_flow_structure;
     :file_details['file_info']['plant_uml'] = plant_uml;
@@ -200,6 +204,19 @@ partition #D0EBFF "function get_python_file_details(file_path: str)" {
     :file_details['file_info']['file_summary'] =\njson.dumps(file_summary).replace(''', '');
     :del file_details['file_info']['file_ast'];
     :<b>return</b> file_details; <<#B2F2BB>>
+}
+partition #D0EBFF "function _unparse(node: ast.AST)" {
+    :<b>def</b> _unparse; <<#D0EBFF>>
+    note right
+      <b>args</b>: node
+      <b>returns</b>: ast.unparse(node), f'<{type(node).~__name~__}>'
+    end note
+    switch (try)
+    case (try body)
+        :<b>return</b> ast.unparse(node); <<#B2F2BB>>
+    case (except Exception)
+        :<b>return</b> f'<{type(node).~__name~__}>'; <<#B2F2BB>>
+    endswitch
 }
 partition #D0EBFF "function own_nodes(node: ast.AST)" {
     :<b>def</b> own_nodes; <<#D0EBFF>>
@@ -256,19 +273,6 @@ partition #D0EBFF "function call_tuples(node: ast.AST, scoped: bool=True)" {
     -[#1971C2]-> calls;
     :<b>_unparse</b>(n.func); <<#DBE4FF>>
     :<b>return</b> [(_unparse(n.func), [_unparse(arg) for arg in n.args]) for n in nodes if\nisinstance(n, ast.Call)]; <<#B2F2BB>>
-}
-partition #D0EBFF "function _unparse(node: ast.AST)" {
-    :<b>def</b> _unparse; <<#D0EBFF>>
-    note right
-      <b>args</b>: node
-      <b>returns</b>: ast.unparse(node), f'<{type(node).~__name~__}>'
-    end note
-    switch (try)
-    case (try body)
-        :<b>return</b> ast.unparse(node); <<#B2F2BB>>
-    case (except Exception)
-        :<b>return</b> f'<{type(node).~__name~__}>'; <<#B2F2BB>>
-    endswitch
 }
 partition #D0EBFF "function argument_names(args: ast.arguments)" {
     :<b>def</b> argument_names; <<#D0EBFF>>
@@ -375,12 +379,15 @@ partition #D0EBFF "function get_code_graph(file_summary: dict, file_ast: ast.AST
         :logic_flow = build_logic_flow(structure, resolver);
         -[#1971C2]-> calls;
         :<b>build_logic_flow</b>(structure, resolver); <<#DBE4FF>>
+        :summary_flow = build_logic_flow(structure, resolver, FLOW_DEPTH);
+        -[#1971C2]-> calls;
+        :<b>build_logic_flow</b>(structure, resolver, FLOW_DEPTH); <<#DBE4FF>>
         :plant_uml = PlantUMLRenderer(resolver, f'{title}\n(detailed)').render_document(detailed_sections(structure));
         -[#C92A2A,dotted]-> instantiates;
         :new <b>PlantUMLRenderer</b>(resolver, f'{title} (detailed)'); <<#FFDEEB>>
         -[#1971C2]-> calls;
         :<b>detailed_sections</b>(structure); <<#DBE4FF>>
-        :plant_uml_summary = PlantUMLRenderer(resolver, f'{title}\n(summary)').render_document([(section['title'], section['flow'], 'module') for\nsection in logic_flow]);
+        :plant_uml_summary = PlantUMLRenderer(resolver, f'{title}\n(summary)').render_document([(section['title'], section['flow'], 'module') for\nsection in summary_flow]);
         -[#C92A2A,dotted]-> instantiates;
         :new <b>PlantUMLRenderer</b>(resolver, f'{title} (summary)'); <<#FFDEEB>>
     case (except Exception as e)
@@ -398,7 +405,7 @@ partition #D0EBFF "function code_graph(file_summary: Dict[str, Union[Dict, str]]
     :<b>def</b> code_graph; <<#D0EBFF>>
     note right
       <b>args</b>: file_summary, resolver
-      <b>returns</b>: {'nodes': list(G.nodes), 'edges': [{'source': s, 'target': t, **d} for s, t, ...
+      <b>returns</b>: {'nodes': list(G.nodes), 'edges': [{'source': s, 'target': t, ~**d} for s, t,...
     end note
     :G = nx.DiGraph();
     partition #D0EBFF "function code_graph.signature_data(signature: Optional[dict])" {
@@ -419,7 +426,7 @@ partition #D0EBFF "function code_graph(file_summary: Dict[str, Union[Dict, str]]
             while (for (method_name, method_details) in class_details['method_defs'].items()) is (each)
                 :qualified = f'{class_name}.{method_name}';
                 :details[qualified] = method_details;
-                :G.add_edge(class_name, qualified, **signature_data(method_details));
+                :G.add_edge(class_name, qualified, ~**signature_data(method_details));
                 -[#1971C2]-> calls;
                 :<b>code_graph.signature_data</b>(method_details); <<#DBE4FF>>
             endwhile (done)
@@ -439,10 +446,10 @@ partition #D0EBFF "function code_graph(file_summary: Dict[str, Union[Dict, str]]
             if (called in call_inputs) then (yes)
                 :data['target_inputs'] = call_inputs[called];
             endif
-            :G.add_edge(source, target, **data);
+            :G.add_edge(source, target, ~**data);
         endwhile (done)
     endwhile (done)
-    :<b>return</b> {'nodes': list(G.nodes), 'edges': [{'source': s, 'target': t, **d} for s, t, d\nin G.edges.data()]}; <<#B2F2BB>>
+    :<b>return</b> {'nodes': list(G.nodes), 'edges': [{'source': s, 'target': t, ~**d} for s, t, d\nin G.edges.data()]}; <<#B2F2BB>>
 }
 partition #D0EBFF "function reorganize_control_flow(code_graph_dict: Dict, control_flow_structur..." {
     :<b>def</b> reorganize_control_flow; <<#D0EBFF>>
@@ -724,10 +731,10 @@ partition #D0EBFF "function _build_node(node: ast.AST, scope: Scope)" {
     :<b>call_tuples</b>(node); <<#DBE4FF>>
     :<b>return</b> {'kind': 'stmt', 'text': _unparse(node), 'calls': call_tuples(node)}; <<#B2F2BB>>
 }
-partition #D0EBFF "function build_logic_flow(structure: List[dict], resolver: CallResolver)" {
+partition #D0EBFF "function build_logic_flow(structure: List[dict], resolver: CallResolver, max_..." {
     :<b>def</b> build_logic_flow; <<#D0EBFF>>
     note right
-      <b>args</b>: structure, resolver
+      <b>args</b>: structure, resolver, max_depth
       <b>returns</b>: [{'title': 'Entry point', 'flow': entry}], sections
     end note
     :definitions: Dict[str, dict] = {};
@@ -777,7 +784,8 @@ partition #D0EBFF "function build_logic_flow(structure: List[dict], resolver: Ca
             endif
             :owner = f'{name}.~__init~__' if kind == 'class' else name;
             :body: List[dict] = [];
-            if (owner in definitions and owner not in expanded and (depth < FLOW_DEPTH)) then (yes)
+            :within_depth = max_depth is None or depth < max_depth;
+            if (owner in definitions and owner not in expanded and within_depth) then (yes)
                 :expanded.add(owner);
                 :body = prune(definitions[owner]['body'], owner, depth + 1);
                 -[#1971C2]-> calls;
@@ -805,7 +813,7 @@ partition #D0EBFF "function build_logic_flow(structure: List[dict], resolver: Ca
             -[#1971C2]-> calls;
             :<b>build_logic_flow.header_calls</b>(node); <<#DBE4FF>>
             if (kind == 'if') then (yes)
-                :branches = [{**branch, 'calls': [], 'body': prune(branch['body'], caller,\ndepth)} for branch in node['branches']];
+                :branches = [{~**branch, 'calls': [], 'body': prune(branch['body'], caller,\ndepth)} for branch in node['branches']];
                 -[#1971C2]-> calls;
                 :<b>build_logic_flow.prune</b>(branch['body'], caller, depth); <<#DBE4FF>>
                 while (while branches and (not branches[-1]['body'])) is (true)
@@ -822,26 +830,26 @@ partition #D0EBFF "function build_logic_flow(structure: List[dict], resolver: Ca
                 -[#1971C2]-> calls;
                 :<b>build_logic_flow.prune</b>(node['orelse'], caller, depth); <<#DBE4FF>>
                 if (body or orelse) then (yes)
-                    :flow.append({**node, 'calls': [], 'body': body, 'orelse': orelse});
+                    :flow.append({~**node, 'calls': [], 'body': body, 'orelse': orelse});
                 endif
             elseif (kind == 'try') then (yes)
                 :parts = {key: prune(node[key], caller, depth) for key in ('body', 'orelse',\n'finalbody')};
                 -[#1971C2]-> calls;
                 :<b>build_logic_flow.prune</b>(node[key], caller, depth); <<#DBE4FF>>
-                :handlers = [{**handler, 'body': prune(handler['body'], caller, depth)} for\nhandler in node['handlers']];
+                :handlers = [{~**handler, 'body': prune(handler['body'], caller, depth)} for\nhandler in node['handlers']];
                 -[#1971C2]-> calls;
                 :<b>build_logic_flow.prune</b>(handler['body'], caller, depth); <<#DBE4FF>>
                 if (any((handler['body'] for handler in handlers))) then (yes)
-                    :flow.append({'kind': 'try', **parts, 'handlers': handlers});
+                    :flow.append({'kind': 'try', ~**parts, 'handlers': handlers});
                 else (no)
                     :flow += parts['body'] + parts['orelse'] + parts['finalbody'];
                 endif
             elseif (kind == 'match') then (yes)
-                :cases = [{**case, 'body': prune(case['body'], caller, depth)} for case in\nnode['cases']];
+                :cases = [{~**case, 'body': prune(case['body'], caller, depth)} for case in\nnode['cases']];
                 -[#1971C2]-> calls;
                 :<b>build_logic_flow.prune</b>(case['body'], caller, depth); <<#DBE4FF>>
                 if (any((case['body'] for case in cases))) then (yes)
-                    :flow.append({**node, 'cases': cases});
+                    :flow.append({~**node, 'cases': cases});
                 endif
             else (no)
                 :flow += prune(ir_children(node), caller, depth);
@@ -945,7 +953,7 @@ partition #D0EBFF "function get_model(model_config_pathname: str)" {
     -[#1971C2]-> calls;
     :<b>instantiate_model</b>(model_config['inference_model']); <<#DBE4FF>>
     if (model is None) then (yes)
-        :raise RuntimeError(f'Could not instantiate the inference model described by\n{pathname}. Fix the config or drop --use_llm.'); <<#FFC9C9>>
+        :raise RuntimeError(f'Could not instantiate the inference model described by\n{pathname}. Fix the config or drop ~--use_llm.'); <<#FFC9C9>>
     endif
     :model_config['model'] = model;
     :<b>return</b> model_config; <<#B2F2BB>>
@@ -971,7 +979,7 @@ partition #D0EBFF "function instantiate_model(model_config: Dict)" {
     :<b>def</b> instantiate_model; <<#D0EBFF>>
     note right
       <b>args</b>: model_config
-      <b>returns</b>: inference_fn(model_path, **model_params), ModelClass(model_path, **model_para...
+      <b>returns</b>: inference_fn(model_path, ~**model_params), ModelClass(model_path, ~**model_pa...
     end note
     switch (try)
     case (try body)
@@ -983,9 +991,9 @@ partition #D0EBFF "function instantiate_model(model_config: Dict)" {
         :inference_fn_name = model_config.get('model_inference_function', '');
         if (inference_fn_name) then (yes)
             :inference_fn = getattr(ModelClass, inference_fn_name);
-            :<b>return</b> inference_fn(model_path, **model_params); <<#B2F2BB>>
+            :<b>return</b> inference_fn(model_path, ~**model_params); <<#B2F2BB>>
         endif
-        :<b>return</b> ModelClass(model_path, **model_params); <<#B2F2BB>>
+        :<b>return</b> ModelClass(model_path, ~**model_params); <<#B2F2BB>>
     case (except Exception as e)
         :logging.error(f'Failed to instantiate the model. Error: {e}');
         :<b>return</b> None; <<#B2F2BB>>
@@ -1092,11 +1100,11 @@ partition #D0EBFF "function write_call_graph_html(file_details: Dict, title: str
     :nodes = [];
     while (for name in graph['nodes']) is (each)
         :kind, info = definitions.get(name, ('external', {}));
-        :nodes.append({'id': name, 'kind': kind, 'depth': depth[name], 'inputs':\ninfo.get(f'{kind}_inputs') or [], 'returns':\nlist(dict.fromkeys(info.get(f'{kind}_returns') or [])), 'bases':\ninfo.get('class_inheritance') or [], 'doc': info.get(f'{kind}_docstring') or '',\n'code': info.get(f'{kind}_code') or ''});
+        :nodes.append({'id': name, 'kind': kind, 'depth': depth[name], 'details':\n{key[len(kind) + 1:]: value for key, value in info.items() if not\nkey.startswith(METHOD_KEY)}});
     endwhile (done)
     :edges = [{'source': edge['source'], 'target': edge['target'], 'args':\nedge.get('target_inputs') or []} for edge in graph['edges']];
-    :flow = file_details['file_info'].get('logic_flow', []);
-    :data = json.dumps({'nodes': nodes, 'edges': edges, 'flow': flow});
+    :file_info = file_details['file_info'];
+    :data = json.dumps({'nodes': nodes, 'edges': edges, 'flow':\nfile_info.get('logic_flow', []), 'diagrams': {'summary': f'{title}.summary.png',\n'detailed': f'{title}.detailed.svg'}, 'file': {'purpose':\nfile_info.get('purpose', ''), 'dependencies': file_info.get('file_dependencies',\n[]), 'constants': file_info.get('file_constants', [])}});
     :data = data.replace('</', '<\\/');
     :page = CALL_GRAPH_TEMPLATE.read_text(encoding='utf-8');
     :page = page.replace('~__TITLE~__', escape(title)).replace('/*DATA*/null', data);
@@ -1126,12 +1134,12 @@ partition #D0EBFF "function parse_args(argv: List[str])" {
     :parser = argparse.ArgumentParser(description='Generate structured datasets from\nPython source code.', epilog='Requires Python 3.10+.', allow_abbrev=False);
     while (for (name, default, help_text) in CLI_OPTIONS) is (each)
         if (isinstance(default, bool)) then (yes)
-            :parser.add_argument(f'--{name}', nargs='?', const=True, default=default,\ntype=cli_bool, metavar='BOOL', help=help_text);
+            :parser.add_argument(f'~--{name}', nargs='?', const=True, default=default,\ntype=cli_bool, metavar='BOOL', help=help_text);
         else (no)
-            :parser.add_argument(f'--{name}', nargs='+', default=[default], metavar='VALUE',\nhelp=f'{help_text} Default: {default}');
+            :parser.add_argument(f'~--{name}', nargs='+', default=[default], metavar='VALUE',\nhelp=f'{help_text} Default: {default}');
         endif
     endwhile (done)
-    :parser.add_argument('--version', action='version', version=f'py2dataset\n{~__version~__}');
+    :parser.add_argument('~--version', action='version', version=f'py2dataset\n{~__version~__}');
     :<b>return</b> {name: ' '.join(value).strip(''') if isinstance(value, list) else value for\nname, value in vars(parser.parse_args(argv[1:])).items()}; <<#B2F2BB>>
 }
 partition #D0EBFF "function cli_bool(text: str)" {
@@ -1176,7 +1184,7 @@ partition #D0EBFF "function clone_github_repo(url: str)" {
             case (except TypeError)
                 :upstream = f'{remote.name}/HEAD';
             endswitch
-            :repo.git.reset('--hard', upstream);
+            :repo.git.reset('~--hard', upstream);
         else (no)
             :Repo.clone_from(url, repo_path);
         endif
@@ -1203,14 +1211,14 @@ partition #D0EBFF "function py2dataset(start: str='', output_dir: str='', questi
     :sys.setrecursionlimit(3000);
     :logging.getLogger().setLevel(logging.WARNING if quiet else logging.INFO);
     if (detailed and (not use_llm)) then (yes)
-        :logging.warning('--detailed has no effect without --use_llm: per-code-object\ndocumentation requires a model. Ignoring --detailed.');
+        :logging.warning('~--detailed has no effect without ~--use_llm: per-code-object\ndocumentation requires a model. Ignoring ~--detailed.');
     endif
     :model_config = get_model(model_config_pathname) if use_llm and single_process\nelse None;
     -[#1971C2]-> calls;
     :<b>get_model</b>(model_config_pathname); <<#DBE4FF>>
     :start_path = Path(start or '.').resolve();
     if (not start_path.is_dir()) then (yes)
-        :raise RuntimeError(f'--start is not a directory: {start_path}'); <<#FFC9C9>>
+        :raise RuntimeError(f'~--start is not a directory: {start_path}'); <<#FFC9C9>>
     endif
     :resolved_output_dir = get_output_dir(output_dir);
     -[#1971C2]-> calls;
@@ -1312,7 +1320,7 @@ partition #D0EBFF "function get_questions(questions_pathname: str)" {
             :questions = json.load(f);
         }
     case (except FileNotFoundError)
-        :logging.error(f'Questions file not found: {questions_pathname}\n Provide\n--questions_pathname or create {QUESTIONS_FILE} in cwd.\n See the py2dataset\nrepo for the expected schema.');
+        :logging.error(f'Questions file not found: {questions_pathname}\n Provide\n~--questions_pathname or create {QUESTIONS_FILE} in cwd.\n See the py2dataset\nrepo for the expected schema.');
         :sys.exit(1);
     case (except json.decoder.JSONDecodeError as e)
         :logging.error(f'Questions file is not valid JSON: {questions_pathname}\n Parse\nerror: {e}');
@@ -1572,7 +1580,7 @@ partition #D0EBFF "function convert_json_to_html(directory: str)" {
         endswitch
     endwhile (done)
 }
-partition #D0EBFF "function render_diagrams(output_dir: str, fmt: str='png')" {
+partition #D0EBFF "function render_diagrams(output_dir: str, fmt: str='auto')" {
     :<b>def</b> render_diagrams; <<#D0EBFF>>
     note right
       <b>args</b>: output_dir, fmt
@@ -1582,13 +1590,13 @@ partition #D0EBFF "function render_diagrams(output_dir: str, fmt: str='png')" {
     case (try body)
         :import render_puml;
     case (except ImportError)
-        :logging.warning('--render: render_puml.py not importable; skipping diagrams');
+        :logging.warning('~--render: render_puml.py not importable; skipping diagrams');
         :<b>return</b>; <<#B2F2BB>>
     endswitch
     :java = render_puml.find_java();
     :jar = str(render_puml.DEFAULT_JAR);
     if (not java or not Path(jar).is_file()) then (yes)
-        :logging.warning(f'--render: need Java and plantuml.jar. Missing {('java' if not\njava else jar)}. Render later with: python render_puml.py --start {output_dir}');
+        :logging.warning(f'~--render: need Java and plantuml.jar. Missing {('java' if not\njava else jar)}. Render later with: python render_puml.py ~--start\n{output_dir}');
         :<b>return</b>; <<#B2F2BB>>
     endif
     :files = render_puml.collect_puml(Path(output_dir), False, False);
@@ -1596,7 +1604,7 @@ partition #D0EBFF "function render_diagrams(output_dir: str, fmt: str='png')" {
         :<b>return</b>; <<#B2F2BB>>
     endif
     :stats = render_puml.render(files, java, jar, fmt, 65536);
-    :logging.info(f'Rendered {stats['ok']} diagrams ({stats['failed']} failed) to\n{fmt}');
+    :logging.info(f'Rendered {stats['ok']} diagrams ({stats['failed']} failed)');
 }
 partition #FFF3BF "class _NoAliasDumper(yaml.SafeDumper)" {
     :<b>class</b> _NoAliasDumper; <<#FFF3BF>>
@@ -1631,6 +1639,33 @@ partition #FFF3BF "class CodeVisitor(ast.NodeVisitor)" {
         -[#C92A2A,dotted]-> instantiates;
         :new <b>Scope</b>(); <<#FFDEEB>>
         :self.constants: List[str] = [];
+        :self.assigned_calls: Dict[str, Dict[str, str]] = {};
+    }
+    partition #D3F9D8 "method CodeVisitor._record_assigned_calls(self, scope: str, owner: str, nodes..." {
+        :<b>def</b> CodeVisitor._record_assigned_calls; <<#D3F9D8>>
+        note right
+          <b>args</b>: self, scope, owner, nodes
+        end note
+        while (for node in nodes) is (each)
+            if (not isinstance(node, (ast.Assign, ast.AnnAssign))) then (yes)
+                :continue;
+            endif
+            if (not isinstance(node.value, ast.Call)) then (yes)
+                :continue;
+            endif
+            :targets = node.targets if isinstance(node, ast.Assign) else [node.target];
+            while (for target in targets) is (each)
+                if (isinstance(target, (ast.Name, ast.Attribute))) then (yes)
+                    :text = _unparse(target);
+                    -[#1971C2]-> calls;
+                    :<b>_unparse</b>(target); <<#DBE4FF>>
+                    :key = owner if owner and text.startswith('self.') else scope;
+                    :self.assigned_calls.setdefault(key, {})[text] = _unparse(node.value.func);
+                    -[#1971C2]-> calls;
+                    :<b>_unparse</b>(node.value.func); <<#DBE4FF>>
+                endif
+            endwhile (done)
+        endwhile (done)
     }
     partition #D3F9D8 "method CodeVisitor._visit_inside(self, node: ast.AST, scope: 'Scope')" {
         :<b>def</b> CodeVisitor._visit_inside; <<#D3F9D8>>
@@ -1648,9 +1683,16 @@ partition #FFF3BF "class CodeVisitor(ast.NodeVisitor)" {
         end note
         :owner = self.scope.owner;
         :qualname = self.scope.qualify(node.name);
+        -[#6741D9,dashed]-> invokes;
+        :<b>Scope.qualify</b>(node.name); <<#E5DBFF>>
         :details = self.extract_details(node, 'method' if owner else 'function');
         -[#6741D9,dashed]-> invokes;
         :<b>CodeVisitor.extract_details</b>(node, 'method' if owner else 'function'); <<#E5DBFF>>
+        :self._record_assigned_calls(qualname, owner, own_nodes(node));
+        -[#6741D9,dashed]-> invokes;
+        :<b>CodeVisitor._record_assigned_calls</b>(qualname, owner, own_nodes(node)); <<#E5DBFF>>
+        -[#1971C2]-> calls;
+        :<b>own_nodes</b>(node); <<#DBE4FF>>
         if (owner) then (yes)
             :self.classes[owner][f'{METHOD_KEY}{node.name}'] = details;
         else (no)
@@ -1660,6 +1702,8 @@ partition #FFF3BF "class CodeVisitor(ast.NodeVisitor)" {
         :self._visit_inside(node, self.scope.in_function(qualname));
         -[#6741D9,dashed]-> invokes;
         :<b>CodeVisitor._visit_inside</b>(node, self.scope.in_function(qualname)); <<#E5DBFF>>
+        -[#6741D9,dashed]-> invokes;
+        :<b>Scope.in_function</b>(qualname); <<#E5DBFF>>
     }
     :visit_AsyncFunctionDef = visit_FunctionDef;
     partition #D3F9D8 "method CodeVisitor.visit_ClassDef(self, node: ast.ClassDef)" {
@@ -1668,12 +1712,16 @@ partition #FFF3BF "class CodeVisitor(ast.NodeVisitor)" {
           <b>args</b>: self, node
         end note
         :qualname = self.scope.qualify(node.name, is_class=True);
+        -[#6741D9,dashed]-> invokes;
+        :<b>Scope.qualify</b>(node.name); <<#E5DBFF>>
         :self.classes[qualname] = self.extract_details(node, 'class');
         -[#6741D9,dashed]-> invokes;
         :<b>CodeVisitor.extract_details</b>(node, 'class'); <<#E5DBFF>>
         :self._visit_inside(node, self.scope.in_class(qualname));
         -[#6741D9,dashed]-> invokes;
         :<b>CodeVisitor._visit_inside</b>(node, self.scope.in_class(qualname)); <<#E5DBFF>>
+        -[#6741D9,dashed]-> invokes;
+        :<b>Scope.in_class</b>(qualname); <<#E5DBFF>>
     }
     partition #D3F9D8 "method CodeVisitor.visit_Assign(self, node: Union[ast.Assign, ast.AnnAssign])" {
         :<b>def</b> CodeVisitor.visit_Assign; <<#D3F9D8>>
@@ -1760,6 +1808,11 @@ partition #FFF3BF "class CodeVisitor(ast.NodeVisitor)" {
           <b>args</b>: self
         end note
         :self.visit(self.tree);
+        :self._record_assigned_calls('', '', own_nodes(self.tree));
+        -[#6741D9,dashed]-> invokes;
+        :<b>CodeVisitor._record_assigned_calls</b>('', '', own_nodes(self.tree)); <<#E5DBFF>>
+        -[#1971C2]-> calls;
+        :<b>own_nodes</b>(self.tree); <<#DBE4FF>>
         :node_walk = list(ast.walk(self.tree));
         :file_dependencies = {alias.name for subnode in node_walk if isinstance(subnode,\nast.Import) for alias in subnode.names} | {subnode.module or '.' * subnode.level\nfor subnode in node_walk if isinstance(subnode, ast.ImportFrom)};
         :function_defs = [{func_name: {'inputs': details['function_inputs'], 'calls':\ndetails['function_calls'], 'call_inputs': details['function_call_inputs'],\n'returns': details['function_returns']}} for func_name, details in\nself.functions.items()];
@@ -1830,17 +1883,20 @@ partition #FFF3BF "class PlantUMLRenderer" {
         :<b>def</b> PlantUMLRenderer._escape; <<#D3F9D8>>
         note right
           <b>args</b>: text
-          <b>returns</b>: text.replace('~__', '~~__')
+          <b>returns</b>: text
           <b>decorators</b>: staticmethod
         end note
         :text = ' '.join(str(text).split()).replace(''', ''');
-        :<b>return</b> text.replace('~__', '~~__'); <<#B2F2BB>>
+        while (for marker in ('~__', '~**', '~//', '~--')) is (each)
+            :text = text.replace(marker, f'~{marker}');
+        endwhile (done)
+        :<b>return</b> text; <<#B2F2BB>>
     }
     partition #D3F9D8 "method PlantUMLRenderer._label(self, text: str)" {
         :<b>def</b> PlantUMLRenderer._label; <<#D3F9D8>>
         note right
           <b>args</b>: self, text
-          <b>returns</b>: text, '\\n'.join(textwrap.wrap(text, PUML_MAX_LABEL) or [text])
+          <b>returns</b>: text, '\\n'.join((f'~{line}' if line[0] in '*#' else line for line in lines))
         end note
         :text = self._escape(text);
         -[#6741D9,dashed]-> invokes;
@@ -1848,7 +1904,8 @@ partition #FFF3BF "class PlantUMLRenderer" {
         if (len(text) <= PUML_MAX_LABEL) then (yes)
             :<b>return</b> text; <<#B2F2BB>>
         endif
-        :<b>return</b> '\\n'.join(textwrap.wrap(text, PUML_MAX_LABEL) or [text]); <<#B2F2BB>>
+        :lines = textwrap.wrap(text, PUML_MAX_LABEL) or [text];
+        :<b>return</b> '\\n'.join((f'~{line}' if line[0] in '*#' else line for line in lines)); <<#B2F2BB>>
     }
     partition #D3F9D8 "method PlantUMLRenderer._short(self, text: str)" {
         :<b>def</b> PlantUMLRenderer._short; <<#D3F9D8>>
@@ -2380,8 +2437,9 @@ partition #FFF3BF "class CallResolver" {
     partition #D3F9D8 "method CallResolver.~__init~__(self, functions: Dict[str, Dict], classes: Dic..." {
         :<b>def</b> CallResolver.~__init~__; <<#D3F9D8>>
         note right
-          <b>args</b>: self, functions, classes
+          <b>args</b>: self, functions, classes, assigned_calls
         end note
+        :self.assigned_calls = assigned_calls or {};
         :self.functions = set(functions);
         :self.classes = set(classes);
         :self.methods = {f'{class_name}.{method_name}' for class_name, class_info in\nclasses.items() for method_name, _ in methods_of(class_info)};
@@ -2418,16 +2476,37 @@ partition #FFF3BF "class CallResolver" {
         :<b>def</b> CallResolver.resolve; <<#D3F9D8>>
         note right
           <b>args</b>: self, caller, target
-          <b>returns</b>: ('method', qualified), ('function', candidate), (self.kind(target), target)
+          <b>returns</b>: ('method', qualified), ('method', f'{name}.{attribute}'), ('function', candid...
         end note
+        :owner = self.owner_class(caller);
+        -[#6741D9,dashed]-> invokes;
+        :<b>CallResolver.owner_class</b>(caller); <<#E5DBFF>>
         if (target.startswith('self.')) then (yes)
-            :owner = self.owner_class(caller);
-            -[#6741D9,dashed]-> invokes;
-            :<b>CallResolver.owner_class</b>(caller); <<#E5DBFF>>
             :qualified = f'{owner}.{target[len('self.'):]}';
             if (owner and qualified in self.methods) then (yes)
                 :<b>return</b> ('method', qualified); <<#B2F2BB>>
             endif
+        endif
+        :receiver, _, attribute = target.rpartition('.');
+        if (receiver) then (yes)
+            :scopes = [owner, ''];
+            :scope = caller;
+            while (while scope) is (true)
+                :scopes.insert(-2, scope);
+                :scope = scope.rpartition('.')[0];
+            endwhile (done)
+            while (for scope in scopes) is (each)
+                :made_by = self.assigned_calls.get(scope, {}).get(receiver);
+                if (made_by and made_by != target) then (yes)
+                    :kind, name = self.resolve(caller, made_by);
+                    -[#6741D9,dashed]-> invokes;
+                    :<b>CallResolver.resolve</b>(caller, made_by); <<#E5DBFF>>
+                    if (kind == 'class' and f'{name}.{attribute}' in self.methods) then (yes)
+                        :<b>return</b> ('method', f'{name}.{attribute}'); <<#B2F2BB>>
+                    endif
+                    :break;
+                endif
+            endwhile (done)
         endif
         :scope = caller;
         while (while scope) is (true)
@@ -2470,7 +2549,7 @@ partition #FFF3BF "class DatasetGenerator" {
         end note
         :body = self.code_qa_dict;
         if (documentation is not None) then (yes)
-            :body = {'Code Documentation': [documentation], **body};
+            :body = {'Code Documentation': [documentation], ~**body};
         endif
         :text = yaml.dump({self.base_name: body}, Dumper=_NoAliasDumper,\nwidth=float('inf'), sort_keys=False, default_flow_style=False, indent=2);
         :self.code_qa_response = re.sub('\\n\\s*\\n', '\n', text).strip();
@@ -2492,7 +2571,7 @@ partition #FFF3BF "class DatasetGenerator" {
           <b>returns</b>: response, response['choices'][0]['text'], str(response)
         end note
         :params = self.model_config['inference_model'].get('generation_params', {});
-        :response = self.llm(prompt, **params);
+        :response = self.llm(prompt, ~**params);
         if (isinstance(response, str)) then (yes)
             :<b>return</b> response; <<#B2F2BB>>
         endif
@@ -2564,7 +2643,7 @@ partition #FFF3BF "class DatasetGenerator" {
             :fits, size = self._fits_context(prompt);
             -[#6741D9,dashed]-> invokes;
             :<b>DatasetGenerator._fits_context</b>(prompt); <<#E5DBFF>>
-            :logging.info(f'***Context Size: {size}');
+            :logging.info(f'~***Context Size: {size}');
             if (fits) then (yes)
                 :break;
             endif
@@ -2594,7 +2673,7 @@ partition #FFF3BF "class DatasetGenerator" {
             :logging.error(f'No documentation for {self.base_name}: {self.llm_error}');
             :<b>return</b> ''; <<#B2F2BB>>
         endif
-        :logging.info(f'***Overall Response: {response}');
+        :logging.info(f'~***Overall Response: {response}');
         if (self.detailed) then (yes)
             :self.get_detailed_response(context, response);
             -[#6741D9,dashed]-> invokes;
@@ -2662,7 +2741,7 @@ partition #FFF3BF "class DatasetGenerator" {
                 :<b>DatasetGenerator._clean_llm_response</b>(self._generate(prompt)); <<#E5DBFF>>
                 -[#6741D9,dashed]-> invokes;
                 :<b>DatasetGenerator._generate</b>(prompt); <<#E5DBFF>>
-                :logging.info(f'\n***Itemized Response: {query}\n{item_response}');
+                :logging.info(f'\n~***Itemized Response: {query}\n{item_response}');
                 :keys = tuple((key for key, _, _ in entries));
                 while (for instruct_item in self.instruct_list) is (each)
                     if (instruct_item['instruction'].startswith(keys)) then (yes)
@@ -2782,7 +2861,7 @@ partition #FFF3BF "class DatasetGenerator" {
                         :<b>unique_join</b>(info.get('class_methods')); <<#DBE4FF>>
                     endif
                 endif
-                :query = question_text.format(filename=self.base_name, **mapping);
+                :query = question_text.format(filename=self.base_name, ~**mapping);
                 :self.process_question(question_id, query, context, info);
                 -[#6741D9,dashed]-> invokes;
                 :<b>DatasetGenerator.process_question</b>(question_id, query, context, info); <<#E5DBFF>>

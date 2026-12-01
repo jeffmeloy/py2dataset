@@ -18,10 +18,17 @@ partition #FFE8CC "Entry point" {
             :<b>collect_puml</b>(start, params['summary_only'], params['detailed_only']); <<#DBE4FF>>
             partition #D0EBFF "render" {
                 :<b>render</b>(files, java, jar, fmt, int(params['limit'])); <<#DBE4FF>>
-                while (for index in range(0, len(files), BATCH_SIZE)) is (each)
-                    :<b>_mtime</b>(output); <<#DBE4FF>>
-                    while (for (path, output, old_mtime) in zip(batch, outputs, before)) is (each)
+                while (for (fmt, group) in groups.items()) is (each)
+                    while (for index in range(0, len(group), BATCH_SIZE)) is (each)
                         :<b>_mtime</b>(output); <<#DBE4FF>>
+                        while (for (path, output, old_mtime) in zip(batch, outputs, before)) is (each)
+                            :<b>_mtime</b>(output); <<#DBE4FF>>
+                            if (_mtime(output) not in (None, old_mtime)) then (yes)
+                                if (fmt == 'svg') then (yes)
+                                    :<b>_add_background</b>(output); <<#DBE4FF>>
+                                endif
+                            endif
+                        endwhile (done)
                     endwhile (done)
                 endwhile (done)
             }

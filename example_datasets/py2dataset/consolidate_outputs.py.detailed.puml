@@ -26,11 +26,11 @@ partition #F1F3F5 "Imports and Globals" {
     :import yaml;
     :YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader);
     :DEFAULT_PURPOSE_PREFIX = 'I) Describe the Purpose';
-    :MEMBER_FIELDS = ('inputs', 'defaults', 'returns', 'calls', 'call_inputs',\n'variables', 'decorators', 'annotations', 'docstring', 'code');
+    :MEMBER_FIELDS = ('inputs', 'defaults', 'returns', 'calls', 'call_inputs',\n'variables', 'decorators', 'annotations', 'docstring', 'purpose', 'code');
     :COUNTERS = ('files', 'records', 'from_details', 'recovered_reanalyzed',\n'recovered_code_only', 'with_doc', 'functions', 'methods', 'classes',\n'code_bytes', 'doc_chars', 'output_bytes');
     :logging.basicConfig(level=logging.INFO, format='%(message)s');
     :_ANALYZER: Any = None;
-    :CLI_OPTIONS = (('root', './algs/', 'Output tree to consolidate; each top-level\ndirectory is one library.'), ('output_dir', './consolidated/', 'Where\n<library>.jsonl.gz and manifest.json go.'), ('questions_pathname',\n'./py2dataset_questions.json', 'Questions file, used to recognise the\ndocumentation row.'), ('libs', '', 'Comma-separated libraries to process.\nDefault: all.'), ('workers', '', 'Libraries processed in parallel. Default: CPU\ncount.'), ('quiet', False, 'Limit logging.'));
+    :CLI_OPTIONS = (('root', './dataset/', 'Output tree to consolidate; each top-\nlevel directory is one library.'), ('output_dir', './consolidated/', 'Where\n<library>.jsonl.gz and manifest.json go.'), ('questions_pathname',\n'./py2dataset_questions.json', 'Questions file, used to recognise the\ndocumentation row.'), ('libs', '', 'Comma-separated libraries to process.\nDefault: all.'), ('workers', '', 'Libraries processed in parallel. Default: CPU\ncount.'), ('quiet', False, 'Limit logging.'));
 }
 partition #FFE8CC "Module Body" {
     if (~__name~__ == '~__main~__') then (yes)
@@ -122,9 +122,9 @@ partition #D0EBFF "function parse_args(argv: List[str])" {
     :parser = argparse.ArgumentParser(description='Fold a py2dataset output tree into\none JSONL per library.', allow_abbrev=False);
     while (for (name, default, help_text) in CLI_OPTIONS) is (each)
         if (isinstance(default, bool)) then (yes)
-            :parser.add_argument(f'--{name}', action='store_true', help=help_text);
+            :parser.add_argument(f'~--{name}', action='store_true', help=help_text);
         else (no)
-            :parser.add_argument(f'--{name}', nargs='+', default=[default], metavar='VALUE',\nhelp=f'{help_text} Default: {default}' if default else help_text);
+            :parser.add_argument(f'~--{name}', nargs='+', default=[default], metavar='VALUE',\nhelp=f'{help_text} Default: {default}' if default else help_text);
         endif
     endwhile (done)
     :<b>return</b> {name: ' '.join(value).strip(''') if isinstance(value, list) else value for\nname, value in vars(parser.parse_args(argv[1:])).items()}; <<#B2F2BB>>
@@ -324,7 +324,7 @@ partition #D0EBFF "function reanalyze(code: str)" {
         :tree = ast.parse(code);
         :visitor = module.CodeVisitor(code, tree);
         :visitor.analyze();
-        :graph = module.code_graph(visitor.file_info['file_summary'],\nmodule.CallResolver(visitor.functions, visitor.classes));
+        :graph = module.code_graph(visitor.file_info['file_summary'],\nmodule.CallResolver(visitor.functions, visitor.classes, visitor.assigned_calls));
     case (except Exception)
         :<b>return</b> None; <<#B2F2BB>>
     endswitch
@@ -386,7 +386,7 @@ partition #D0EBFF "function build_record(library: str, rel_path: str, details: D
     :<b>member_record</b>(name, 'function', info); <<#DBE4FF>>
     -[#1971C2]-> calls;
     :<b>class_record</b>(name, info); <<#DBE4FF>>
-    :<b>return</b> {'library': library, 'path': rel_path, 'sha1':\nhashlib.sha1(code.encode('utf-8')).hexdigest(), 'source': source, 'code': code,\n'doc': doc, 'dependencies': as_list(file_info.get('file_dependencies')),\n'constants': as_list(file_info.get('file_constants')), 'functions':\n[member_record(name, 'function', info) for name, info in\n(details.get('functions') or {}).items() if isinstance(info, dict)], 'classes':\n[class_record(name, info) for name, info in (details.get('classes') or\n{}).items() if isinstance(info, dict)], 'call_graph': {'nodes':\nlist(graph.get('nodes') or []), 'edges': list(graph.get('edges') or [])}}; <<#B2F2BB>>
+    :<b>return</b> {'library': library, 'path': rel_path, 'sha1':\nhashlib.sha1(code.encode('utf-8')).hexdigest(), 'source': source, 'code': code,\n'doc': doc, 'dependencies': as_list(file_info.get('file_dependencies')),\n'constants': as_list(file_info.get('file_constants')), 'functions':\n[member_record(name, 'function', info) for name, info in\n(details.get('functions') or {}).items() if isinstance(info, dict)], 'classes':\n[class_record(name, info) for name, info in (details.get('classes') or\n{}).items() if isinstance(info, dict)], 'call_graph': {'nodes':\nlist(graph.get('nodes') or []), 'edges': list(graph.get('edges') or [])},\n'logic_flow': list(file_info.get('logic_flow') or [])}; <<#B2F2BB>>
 }
 partition #D0EBFF "function as_list(value: Any)" {
     :<b>def</b> as_list; <<#D0EBFF>>
@@ -430,7 +430,7 @@ partition #D0EBFF "function member_record(name: str, prefix: str, info: Dict)" {
             :record[field] = as_dict(value);
             -[#1971C2]-> calls;
             :<b>as_dict</b>(value); <<#DBE4FF>>
-        elseif (field in ('docstring', 'code')) then (yes)
+        elseif (field in ('docstring', 'purpose', 'code')) then (yes)
             :record[field] = as_text(value);
             -[#1971C2]-> calls;
             :<b>as_text</b>(value); <<#DBE4FF>>
