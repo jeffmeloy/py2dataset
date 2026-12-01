@@ -233,13 +233,13 @@ python -m pytest tests
 
 ## Documentation
 
-py2dataset documents itself. The `./example_datasets` directory holds its output run against its own three scripts with the WestLake-7B model, plus the rendered diagrams:
+py2dataset documents itself. The `./example_datasets` directory holds its output run against its own three scripts, without a model, plus the rendered diagrams:
 
 ```bash
-python py2dataset.py --start . --output_dir ./example_datasets --use_llm --single_process --detailed
+python py2dataset.py --start . --output_dir ./example_datasets
 python render_puml.py --start ./example_datasets
 ```
 
-Open `example_datasets/py2dataset/py2dataset.py.entire_code_graph.html` for the interactive call graph, and `example_datasets/sharegpt.json` for the model-written documentation paired with the code.
+Open `example_datasets/py2dataset/py2dataset.py.entire_code_graph.html` for the interactive page. Because no model was used, `sharegpt.json` is empty and the pages show no model-written text; add `--use_llm --detailed` to fill both in.
 
 For the current API, read `py2dataset.py` — every public function carries a docstring, and the example page above is the map of the whole module.
