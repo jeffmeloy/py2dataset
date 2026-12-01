@@ -11,7 +11,11 @@ The datasets can be used to understand a codebase or to train language models. T
 - Click a definition to see what it calls, what calls it, its inputs, returns, docstring and source.
 - Narrow the view to a selection and its neighbours; drag to pan, scroll to zoom.
 
-[py2dataset.uml](py2dataset.uml) is a one-page PlantUML overview of the processing pipeline, and [py2dataset.summary.puml](py2dataset.summary.puml) is the generated activity diagram of the module.
+The processing pipeline, rendered from the hand-written [py2dataset.uml](py2dataset.uml) (`java -jar plantuml.jar -tpng py2dataset.uml`):
+
+![py2dataset pipeline](py2dataset.png)
+
+[py2dataset.summary.puml](py2dataset.summary.puml) is the generated activity diagram of the module itself.
 
 ## Overview
 
