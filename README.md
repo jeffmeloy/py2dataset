@@ -11,6 +11,7 @@ The datasets can be used to understand a codebase or to train language models. T
 - Click a definition to see what it calls, what calls it, its inputs, returns, docstring and source.
 - Narrow the view to a selection and its neighbours; drag to pan, scroll to zoom.
 - Switch to **Logic flow** for a collapsible outline of what the file does: where execution starts, the branches and loops that lead to a call into the file's own code, and each call followed into its function.
+- Switch to **Details** to browse everything `details.yaml` records: each function, class and method with its inputs, defaults, returns, variables, attributes, docstring and source, plus the model-written purpose for each and the model's documentation of the whole file when a model was used.
 
 The processing pipeline, rendered from the hand-written [py2dataset.uml](py2dataset.uml) (`java -jar plantuml.jar -tpng py2dataset.uml`):
 
@@ -115,7 +116,7 @@ Per Python file:
 | `<name>.py.code_details.yaml` | Organized summary of code objects |
 | `<name>.py.summary.puml` | PlantUML activity diagram of the logic flow |
 | `<name>.py.detailed.puml` | PlantUML activity diagram, every statement |
-| `<name>.py.entire_code_graph.html` | Interactive call graph (self-contained page) |
+| `<name>.py.entire_code_graph.html` | Interactive page: call graph, logic flow, and an explorer for the details and model documentation |
 | `<name>.py.details.yaml.sha1` | Hash of the source and run settings, for `--skip_regen` |
 | `<name>.py.instruct.json` | Instruction/input/output triplets (only with `--instruct`) |
 | `<name>.py.summary.png` / `<name>.py.detailed.svg` | Rendered diagrams (requires `--render`) |

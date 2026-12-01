@@ -350,7 +350,9 @@ def write_call_graph_html(file_details: Dict, title: str, output_file: Path) -> 
     The page lays nodes out by call depth and lets the reader search, hide
     library and builtin calls (typically most of the graph), and click a
     definition to see its callers, callees, signature, docstring and source.
-    A second view shows the file's logic flow as a collapsible outline.
+    A second view shows the file's logic flow as a collapsible outline, and a
+    third browses everything details.yaml records: the AST facts for each
+    definition and, when a model was used, its documentation.
     Everything is inline - no network access, no dependencies.
     """
     graph = file_details["file_info"]["entire_code_graph"]
@@ -371,11 +373,14 @@ def write_call_graph_html(file_details: Dict, title: str, output_file: Path) -> 
                 "id": name,
                 "kind": kind,
                 "depth": depth[name],
-                "inputs": info.get(f"{kind}_inputs") or [],
-                "returns": list(dict.fromkeys(info.get(f"{kind}_returns") or [])),
-                "bases": info.get("class_inheritance") or [],
-                "doc": info.get(f"{kind}_docstring") or "",
-                "code": info.get(f"{kind}_code") or "",
+                # Everything details.yaml records about the definition, with
+                # the `function_` / `class_` / `method_` key prefix removed. A
+                # class's methods are nodes of their own.
+                "details": {
+                    key[len(kind) + 1 :]: value
+                    for key, value in info.items()
+                    if not key.startswith(METHOD_KEY)
+                },
             }
         )
     edges = [
@@ -387,8 +392,19 @@ def write_call_graph_html(file_details: Dict, title: str, output_file: Path) -> 
         for edge in graph["edges"]
     ]
     # "</" must not appear inside a <script> block.
-    flow = file_details["file_info"].get("logic_flow", [])
-    data = json.dumps({"nodes": nodes, "edges": edges, "flow": flow})
+    file_info = file_details["file_info"]
+    data = json.dumps(
+        {
+            "nodes": nodes,
+            "edges": edges,
+            "flow": file_info.get("logic_flow", []),
+            "file": {
+                "purpose": file_info.get("purpose", ""),
+                "dependencies": file_info.get("file_dependencies", []),
+                "constants": file_info.get("file_constants", []),
+            },
+        }
+    )
     data = data.replace("</", "<\\/")
     page = CALL_GRAPH_TEMPLATE.read_text(encoding="utf-8")
     page = page.replace("__TITLE__", escape(title)).replace("/*DATA*/null", data)

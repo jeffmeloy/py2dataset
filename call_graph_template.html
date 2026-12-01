@@ -72,9 +72,17 @@ aside li button { font: inherit; padding: 1px 7px; margin-right: 4px; }
 .tabs { display: flex; }
 .tabs button { border-radius: 0; }
 .tabs button:first-child { border-radius: 6px 0 0 6px; }
-.tabs button:last-child { border-radius: 0 6px 6px 0; border-left: 0; }
+.tabs button + button { border-left: 0; }
+.tabs button:last-child { border-radius: 0 6px 6px 0; }
 .tabs button[aria-pressed=true] { background: var(--fg); color: var(--bg); border-color: var(--fg); }
-body.flow .graph-only, body:not(.flow) .flow-only { display: none; }
+body:not(.graph) .graph-only, body:not(.flow) .flow-only, body:not(.details) .details-only { display: none; }
+body.details aside { width: auto; max-width: none; flex: 1; }
+#outline { width: 340px; max-width: 45%; overflow: auto; padding: 10px 16px; font: 12px/1.5 ui-monospace, Consolas, monospace; }
+#outline h2 { font: 600 11px system-ui, sans-serif; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 14px 0 4px; }
+#outline .callbtn { display: block; margin: 2px 0; text-align: left; }
+#outline .methods { margin-left: 14px; }
+#outline .callbtn.hidden { display: none; }
+aside .purpose { white-space: pre-wrap; border-left: 3px solid var(--callers); padding-left: 10px; }
 #flow { flex: 1; min-width: 0; overflow: auto; padding: 14px 20px; font: 12px/1.5 ui-monospace, Consolas, monospace; }
 #flow h2 { font: 600 13px system-ui, sans-serif; margin: 12px 0 6px; }
 #flow .block { margin-left: 7px; padding-left: 14px; border-left: 2px solid var(--line); }
@@ -105,13 +113,14 @@ body.flow .graph-only, body:not(.flow) .flow-only { display: none; }
 .edge.callers { stroke: var(--callers); stroke-width: 1.8; }
 </style>
 </head>
-<body>
+<body class="graph">
 <header>
   <h1>__TITLE__</h1>
   <input id="search" type="search" placeholder="Find a function, class or call" aria-label="Find a node">
   <div class="tabs">
     <button id="tab-graph" type="button" aria-pressed="true">Call graph</button>
     <button id="tab-flow" type="button" aria-pressed="false">Logic flow</button>
+    <button id="tab-details" type="button" aria-pressed="false">Details</button>
   </div>
   <label class="graph-only"><input id="external" type="checkbox"> External calls</label>
   <label class="graph-only"><input id="isolate" type="checkbox"> Only the selection and its neighbours</label>
@@ -127,6 +136,7 @@ body.flow .graph-only, body:not(.flow) .flow-only { display: none; }
 </header>
 <main>
   <div id="flow" class="flow-only"></div>
+  <nav id="outline" class="details-only" aria-label="Definitions"></nav>
   <svg id="graph" class="graph-only" role="img" aria-label="Call graph">
     <defs>
       <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -138,9 +148,10 @@ body.flow .graph-only, body:not(.flow) .flow-only { display: none; }
   <aside id="panel"></aside>
 </main>
 <script>
-// Written by py2dataset: {nodes: [{id, kind, depth, inputs, returns, bases, doc, code}],
+// Written by py2dataset: {nodes: [{id, kind, depth, details: {...as in details.yaml}}],
 //                         edges: [{source, target, args}],
-//                         flow: [{title, flow: [call | if | loop | try | match]}]}
+//                         flow: [{title, flow: [call | if | loop | try | match]}],
+//                         file: {purpose, dependencies, constants}}
 const DATA = /*DATA*/null;
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -292,6 +303,7 @@ function select(id, centre = false) {
   if (state.isolate) fit(0.75);
   else if (centre && id) centreOn(id);
   markFlow();
+  markOutline();
   showPanel();
 }
 
@@ -374,11 +386,49 @@ function markFlow() {
   }
 }
 
-function setView(flow) {
-  document.body.classList.toggle("flow", flow);
-  document.getElementById("tab-flow").setAttribute("aria-pressed", flow);
-  document.getElementById("tab-graph").setAttribute("aria-pressed", !flow);
-  if (!flow) fit(0.75);
+function setView(view) {
+  for (const name of ["graph", "flow", "details"]) {
+    document.body.classList.toggle(name, name === view);
+    document.getElementById(`tab-${name}`).setAttribute("aria-pressed", name === view);
+  }
+  if (view === "graph") fit(0.75);
+}
+
+// --- details: every definition the file makes, to browse without the graph ---
+const outline = document.getElementById("outline");
+
+function outlineButton(node, label) {
+  const button = html("button", label, `callbtn ${node.kind}`);
+  button.type = "button";
+  button.dataset.id = node.id;
+  button.addEventListener("click", () => select(node.id));
+  return button;
+}
+
+function drawOutline() {
+  const fileButton = html("button", "File overview", "callbtn");
+  fileButton.type = "button";
+  fileButton.addEventListener("click", () => select(null));
+  outline.append(fileButton);
+  const of = kind => DATA.nodes.filter(node => node.kind === kind);
+  if (of("function").length) outline.append(html("h2", "Functions"));
+  of("function").forEach(node => outline.append(outlineButton(node, node.id)));
+  if (of("class").length) outline.append(html("h2", "Classes"));
+  for (const cls of of("class")) {
+    outline.append(outlineButton(cls, cls.id));
+    const methods = html("div", undefined, "methods");
+    of("method").filter(node => node.id.startsWith(`${cls.id}.`) && !node.id.slice(cls.id.length + 1).includes("."))
+      .forEach(node => methods.append(outlineButton(node, node.id.slice(cls.id.length + 1))));
+    outline.append(methods);
+  }
+}
+
+function markOutline() {
+  const query = state.query.toLowerCase();
+  for (const button of outline.querySelectorAll(".callbtn[data-id]")) {
+    button.classList.toggle("selected", button.dataset.id === state.selected);
+    button.classList.toggle("hidden", Boolean(query) && !button.dataset.id.toLowerCase().includes(query));
+  }
 }
 
 function linkList(title, edges, pick) {
@@ -400,37 +450,58 @@ function linkList(title, edges, pick) {
   return fragment;
 }
 
+// Fields of a definition as details.yaml names them, in reading order.
+// call_inputs is shown with Calls; calls and name are in the lists and title.
+const FIELDS = [
+  ["inputs", "Inputs"], ["defaults", "Defaults"], ["returns", "Returns"],
+  ["inheritance", "Inherits"], ["attributes", "Attributes"], ["methods", "Methods"],
+  ["static_methods", "Static methods"], ["variables", "Variables"],
+  ["decorators", "Decorators"], ["annotations", "Annotations"], ["properties", "Properties"],
+];
+
+function addField(title, value, className) {
+  const values = Array.isArray(value) ? [...new Set(value)] : value ? [value] : [];
+  if (values.length) panel.append(html("h3", title), html("p", values.join(", "), className));
+}
+
+function showFile() {
+  const count = kind => DATA.nodes.filter(n => n.kind === kind).length;
+  panel.append(
+    html("h2", document.title.replace(" call graph", "")),
+    html("p", `${count("function")} functions, ${count("method")} methods, ${count("class")} classes, `
+      + `${count("external")} external calls, ${DATA.edges.length} call edges.`));
+  if (DATA.file.purpose) panel.append(html("h3", "Documentation (model-written)"), html("p", DATA.file.purpose, "purpose"));
+  addField("Dependencies", DATA.file.dependencies);
+  addField("Constants", DATA.file.constants);
+  panel.append(
+    html("h3", "Views"),
+    html("p", "Call graph: callers are to the left of what they call. Drag to pan, scroll to zoom.", "muted"),
+    html("p", "Logic flow: starts where execution starts, keeps the branches and loops that lead "
+      + "to a call into this file, and follows each call into its function.", "muted"),
+    html("p", "Details: every function, class and method with what the analysis recorded about "
+      + "it. Click a definition in any view to see it here.", "muted"));
+}
+
 function showPanel() {
   panel.replaceChildren();
   const node = byId.get(state.selected);
-  if (!node) {
-    const count = kind => DATA.nodes.filter(n => n.kind === kind).length;
-    panel.append(
-      html("h2", document.title),
-      html("p", `${count("function")} functions, ${count("method")} methods, ${count("class")} classes, `
-        + `${count("external")} external calls, ${DATA.edges.length} call edges.`),
-      html("p", "Callers are to the left of what they call. Click a node to see what it calls, "
-        + "what calls it, and its source. Drag to pan, scroll to zoom.", "muted"),
-      html("p", "Logic flow shows what the file does: it starts where execution starts, keeps the "
-        + "branches and loops that lead to a call into this file, and follows each call into "
-        + "its function.", "muted"));
-    return;
-  }
+  if (!node) { showFile(); return; }
+  const details = node.details;
   panel.append(html("h2", node.id), html("span", node.kind, "badge"));
   if (calls.get(node.id).some(edge => edge.target === node.id)) panel.append(" ", html("span", "recursive", "badge"));
-  for (const [title, values] of [["Inputs", node.inputs], ["Returns", node.returns], ["Inherits", node.bases]]) {
-    if (values.length) panel.append(html("h3", title), html("p", values.join(", ")));
-  }
-  if (node.doc) panel.append(html("h3", "Docstring"), html("p", node.doc, "doc"));
+  if (details.purpose) panel.append(html("h3", "Purpose (model-written)"), html("p", details.purpose, "purpose"));
+  if (details.docstring) panel.append(html("h3", "Docstring"), html("p", details.docstring, "doc"));
+  for (const [key, title] of FIELDS) addField(title, details[key]);
   panel.append(linkList("Calls", calls.get(node.id), edge => edge.target));
   panel.append(linkList("Called by", callers.get(node.id), edge => edge.source));
-  if (node.code) panel.append(html("h3", "Source"), html("pre", node.code));
+  if (details.code) panel.append(html("h3", "Source"), html("pre", details.code));
 }
 
 // --- controls ---
-document.getElementById("search").addEventListener("input", event => { state.query = event.target.value.trim(); draw(); markFlow(); });
-document.getElementById("tab-graph").addEventListener("click", () => setView(false));
-document.getElementById("tab-flow").addEventListener("click", () => setView(true));
+document.getElementById("search").addEventListener("input", event => { state.query = event.target.value.trim(); draw(); markFlow(); markOutline(); });
+for (const name of ["graph", "flow", "details"]) {
+  document.getElementById(`tab-${name}`).addEventListener("click", () => setView(name));
+}
 for (const [id, open] of [["expand", true], ["collapse", false]]) {
   document.getElementById(id).addEventListener("click", () => {
     flowView.querySelectorAll("details").forEach(details => { details.open = open; });
@@ -469,6 +540,7 @@ svg.addEventListener("wheel", event => {
 
 draw();
 drawFlow();
+drawOutline();
 fit(0.75);
 showPanel();
 </script>
