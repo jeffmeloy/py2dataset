@@ -179,13 +179,19 @@ def test_run_writes_per_file_and_combined_outputs(project, tmp_path, questions_p
         "mod.py.code_details.yaml",
         "mod.py.puml",
         "mod.py.summary.puml",
-        "mod.py.entire_code_graph.png",
+        "mod.py.entire_code_graph.html",
     ):
         assert (out / "proj" / name).is_file(), name
     for name in ("instruct.json", "document_code.json", "sharegpt.json"):
         assert (out / name).is_file(), name
     assert not (out / "report.json").exists()
     yaml.safe_load((out / "proj" / "mod.py.details.yaml").read_text(encoding="utf-8"))
+    page = (out / "proj" / "mod.py.entire_code_graph.html").read_text(encoding="utf-8")
+    data = json.loads(page.split("const DATA = ", 1)[1].split(";\n", 1)[0])
+    kinds = {node["id"]: node["kind"] for node in data["nodes"]}
+    assert kinds["merge"] == "function" and kinds["C.open"] == "method"
+    assert kinds["C"] == "class" and kinds["open"] == "external"
+    assert {"source": "C.run", "target": "C.open", "args": ["'x'"]} in data["edges"]
 
 
 def test_skip_regen_skips_an_unchanged_file(project, tmp_path, questions_path):

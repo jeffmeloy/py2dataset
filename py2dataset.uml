@@ -1,67 +1,73 @@
 @startuml
-'Used to create py2dataset.png from https://www.plantuml.com/plantuml/uml'
-:> python py2dataset.py <optional arguments>; 
+title py2dataset pipeline
 
-:def main():
-    Command-line entry point for processing Python files and generating datasets.
-    Optional command-line arguments:
-    --start (str, optional): Starting directory for Python files or GitHub repository Python files. Default: cwd.
-    --output_dir (str, optional): Directory to write the output files. Default: ./dataset/.
-    --questions_pathname (str, optional): Path and filename of the questions file. Default: ./py2dataset_questions.json.
-    --model_config_pathname (str, optional): Path and filename of the model configuration file. Default: ./py2dataset_model_config.yaml.
-    --use_llm (bool, optional): Use llm to answer code purpose question. Default: False.
-    --quiet (bool, optional): Limit logging output. Default: False.
-    --single_process (bool, optional): Use a single process to process Python files. Default: False.
-    --detailed (bool, optional): Include detailed analysis. Default: False.
-    --html (bool, optional): Generate HTML output. Default: False.
-    --skip_regen (bool, optional): Skip regeneration of existing instruct.json files. Default: False.
-    --I (bool, optional): Interactive mode. Default: False.
-    --help: Display main() docstring.;
+:> python py2dataset.py <options>;
 
-:py2dataset():
-- Parse command line arguments
-- Read questions from file or use defaults
-- Get model configuration (if use_llm)
-- Obtain Python File listing within <starting directory>;
+:main()
+- parse_args(): argparse; unknown options are an error
+- --I: prompt for each value
+- --start <github url>: clone_github_repo();
 
-while (More Python Files?) is (yes)
-  :process_single_python_file():
-  - get_python_file_details(): Extract code details from AST
-  - get_code_graph(): Generate code relationship graphs
-  - DatasetGenerator.generate(): Generate instruction-input-output triplets;
-  
-  while (More questions?) is (yes)
-    :process_question(): Use the AST obtained data to answer question;
-    if (use_llm and file_purpose question) then (yes)
-      :get_response_from_llm(): Use the llm to describe the code's purpose;
+:py2dataset()
+- get_model(), if use_llm and single_process
+- get_questions(): load and validate the questions file
+- hash the run settings (questions, LLM flags, model config);
+
+while (More .py files under --start?) is (yes)
+  if (skip_regen and source + settings hash unchanged) then (yes)
+    :skip the file;
+  else (no)
+    :process_single_python_file()
+    (in its own process when use_llm without single_process);
+
+    :get_python_file_details()
+    - CodeVisitor: functions, classes, methods, constants
+    - code_graph(): call graph, calls resolved by CallResolver
+    - build_control_flow() -> PlantUMLRenderer: full and summary diagrams;
+
+    :DatasetGenerator.generate();
+    while (More questions?) is (yes)
+      :process_question(): answer from the AST details;
+      if (file_purpose question and use_llm) then (yes)
+        :get_response_from_llm()
+        shrink the context until the prompt fits the budget;
+        if (detailed) then (yes)
+          :get_detailed_response(): one completion per code object;
+        else (no)
+        endif
+      else (no)
+      endif
+      :append {instruction, input, output} to instruct_list;
+    endwhile (done)
+
+    :save_python_data()
+    - <name>.py.instruct.json
+    - <name>.py.details.yaml
+    - <name>.py.code_details.yaml
+    - <name>.py.puml and <name>.py.summary.puml
+    - <name>.py.entire_code_graph.html (write_call_graph_html);
+
+    if (failed, or the model produced no documentation) then (yes)
+      :record the failure for report.json;
     else (no)
+      :write <name>.py.instruct.json.sha1;
     endif
-    if (use_llm and detailed) then (yes)
-      :get_detailed_response(): Use llm to describe purpose and significance of each code object;
-    else (no)
-    endif
-    :Construct instruct_list data
-    - instruction = current question
-    - input = code element
-    - output = answer to current question;
-  endwhile
-  
-  :save_python_data():
-  - Save datasets and code file details
-    - <filename>.instruct.json
-    - <filename>.details.yaml
-    - <filename>.code_details.yaml
-  - create_code_graph(): Save code graph
-    - <filename>.entire_code_graph.png;
-endwhile
+  endif
+endwhile (done)
 
-:combine_json_files():
-- Combine all qa and instruct JSON files and create other datasets
-  - instruct.json - instruction/input/output dataset
-  - document_code.json - document/code dataset, if use_llm
-  - sharegpt.json - system/human/gpt dataset, if use_llm
-  - code_details.yaml - yaml formatted file, if use_llm
-  - corresponding .html files for each of the .json files, if html;
+:prune_orphaned_outputs(): drop outputs whose source is gone;
 
-:End;
+:combine_json_files()
+- instruct.json: instruction/input/output rows
+- document_code.json: document/code pairs, if use_llm
+- sharegpt.json: system/human/gpt conversations, if use_llm
+- code_details.yaml: every file's code details
+- .html tables of the .json datasets, if html;
+
+if (render) then (yes)
+  :render_diagrams(): .puml -> .svg via render_puml.py (needs Java);
+else (no)
+endif
+
+stop
 @enduml

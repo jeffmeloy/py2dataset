@@ -11,11 +11,11 @@ skinparam NoteBorderColor #CED4DA
 start
 -- Imports and Globals --
 partition #F1F3F5 "Imports and Globals" {
-    :44 statements;
+    :38 statements;
 }
 -- Module Body --
 partition #FFE8CC "Module Body" {
-    :2 statements | 2 branches;
+    :1 statement | 1 branch;
     -[#1971C2]-> calls;
     :<b>main</b>(); <<#DBE4FF>>
 }
@@ -399,7 +399,7 @@ partition #D0EBFF "function save_python_data(file_details: dict, instruct_list: 
     -[#1971C2]-> calls;
     :<b>write_file</b>(instruct_list, output_subdir / f'{base_name}.instruct.json'); <<#DBE4FF>>
     -[#1971C2]-> calls;
-    :<b>create_code_graph</b>(file_details, base_name, output_subdir); <<#DBE4FF>>
+    :<b>write_call_graph_html</b>(file_details, base_name, output_subdir / f'{base_name}.entire_code_graph.html'); <<#DBE4FF>>
 }
 partition #D0EBFF "function write_file(data: Union[List, Dict], file_path: Path)" {
     :<b>def</b> write_file; <<#D0EBFF>>
@@ -408,58 +408,17 @@ partition #D0EBFF "function write_file(data: Union[List, Dict], file_path: Path)
     end note
     :3 statements | 1 branch;
 }
-partition #D0EBFF "function create_code_graph(file_details: Dict, base_name: str, output_subdir:..." {
-    :<b>def</b> create_code_graph; <<#D0EBFF>>
+partition #D0EBFF "function write_call_graph_html(file_details: Dict, title: str, output_file: P..." {
+    :<b>def</b> write_call_graph_html; <<#D0EBFF>>
     note right
-      <b>args</b>: file_details, base_name, output_subdir
+      <b>args</b>: file_details, title, output_file
       <b>returns</b>: None
     end note
-    :9 statements | 2 branches | 1 return;
-    -[#1971C2]-> calls;
-    :<b>build_call_graph</b>(file_details); <<#DBE4FF>>
-    -[#C92A2A,dotted]-> instantiates;
-    :new <b>CallResolver</b>(file_details['functions'], file_details['classes']); <<#FFDEEB>>
-    -[#1971C2]-> calls;
-    :<b>_render_call_graph</b>(G, kinds, output_subdir / f'{base_name}.{graph_type}.png'); <<#DBE4FF>>
-}
-partition #D0EBFF "function build_call_graph(file_details: Dict)" {
-    :<b>def</b> build_call_graph; <<#D0EBFF>>
-    note right
-      <b>args</b>: file_details
-      <b>returns</b>: G
-    end note
-    :5 statements | 1 branch | 1 loop | 1 return;
-}
-partition #D0EBFF "function _render_call_graph(G: nx.DiGraph, kinds: Dict[str, str], output_file..." {
-    :<b>def</b> _render_call_graph; <<#D0EBFF>>
-    note right
-      <b>args</b>: G, kinds, output_file
-    end note
-    :18 statements | 3 branches | 1 loop | 1 try block;
-    -[#1971C2]-> calls;
-    :<b>_get_graph_layout</b>(G); <<#DBE4FF>>
-    -[#1971C2]-> calls;
-    :<b>quantize_png</b>(output_file); <<#DBE4FF>>
-}
-partition #D0EBFF "function _get_graph_layout(G: nx.DiGraph)" {
-    :<b>def</b> _get_graph_layout; <<#D0EBFF>>
-    note right
-      <b>args</b>: G
-      <b>returns</b>: graphviz_layout(G, prog='dot'), _layered_layout(G), nx.spring_layout(G, seed=0)
-    end note
-    :5 statements | 1 branch | 2 try blocks | 3 returns;
-    -[#1971C2]-> calls;
-    :<b>_layered_layout</b>(G); <<#DBE4FF>>
-}
-partition #D0EBFF "function _layered_layout(G: nx.DiGraph)" {
-    :<b>def</b> _layered_layout; <<#D0EBFF>>
-    note right
-      <b>args</b>: G
-      <b>returns</b>: {node: (x, -y) for node, (x, y) in pos.items()}
-    end note
-    :2 statements | 1 loop | 1 return;
+    :16 statements | 1 branch | 3 loops | 1 return;
     -[#1971C2]-> calls;
     :<b>_call_depth</b>(G); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>methods_of</b>(class_info); <<#DBE4FF>>
 }
 partition #D0EBFF "function _call_depth(G: nx.DiGraph)" {
     :<b>def</b> _call_depth; <<#D0EBFF>>
@@ -468,23 +427,6 @@ partition #D0EBFF "function _call_depth(G: nx.DiGraph)" {
       <b>returns</b>: {node: depth_of_component[component] for node, component in condensed.graph['...
     end note
     :3 statements | 2 loops | 1 return;
-}
-partition #D0EBFF "function quantize_png(path: Path)" {
-    :<b>def</b> quantize_png; <<#D0EBFF>>
-    note right
-      <b>args</b>: path
-      <b>returns</b>: None
-    end note
-    :5 statements | 2 try blocks | 1 return;
-    -[#1971C2]-> calls;
-    :<b>_graph_palette</b>(); <<#DBE4FF>>
-}
-partition #D0EBFF "function _graph_palette()" {
-    :<b>def</b> _graph_palette; <<#D0EBFF>>
-    note right
-      <b>returns</b>: flat + [0] * (768 - len(flat))
-    end note
-    :6 statements | 2 loops | 1 return;
 }
 partition #D0EBFF "function parse_args(argv: List[str])" {
     :<b>def</b> parse_args; <<#D0EBFF>>

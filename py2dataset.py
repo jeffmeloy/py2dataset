@@ -28,7 +28,6 @@ import string
 import argparse
 import copy
 import json
-import math
 import queue
 import hashlib
 import logging
@@ -42,10 +41,6 @@ from multiprocessing import Process, Queue
 
 import yaml
 import networkx as nx
-import matplotlib
-
-matplotlib.use("Agg")  # only ever writes PNGs: never open a GUI backend
-import matplotlib.pyplot as plt  # noqa: E402
 
 
 # ============================================================
@@ -81,14 +76,6 @@ QUESTION_PLACEHOLDERS = {
 }
 
 logging.basicConfig(level=logging.INFO)
-
-# Graph labels are raw source text, and matplotlib parses `$...$` as LaTeX
-# mathtext - an underscore inside then reads as a subscript and raises
-# ParseSyntaxException mid-render, leaving a degraded .entire_code_graph.png.
-# networkx 3.2 has no per-call parse_math override, so switch it off globally.
-# Guarded: the rcParam only exists from matplotlib 3.7.
-if "text.parse_math" in plt.rcParams:
-    plt.rcParams["text.parse_math"] = False
 
 
 # ============================================================
@@ -335,11 +322,11 @@ def combine_json_files(
 # ============================================================
 
 
-_GRAPHVIZ_WARNED = False
+CALL_GRAPH_TEMPLATE = Path(__file__).resolve().parent / "call_graph_template.html"
 
 
 def _call_depth(G: nx.DiGraph) -> Dict[str, int]:
-    """Assign each node a layer: callers above the things they call.
+    """Assign each node a layer: callers before the things they call.
 
     Condensing strongly-connected components first means recursion and mutual
     recursion collapse to a single layer instead of making the graph
@@ -356,203 +343,67 @@ def _call_depth(G: nx.DiGraph) -> Dict[str, int]:
     }
 
 
-def _layered_layout(G: nx.DiGraph) -> Dict:
-    """Rank nodes by call depth so the graph reads top-down like the code."""
-    for node, depth in _call_depth(G).items():
-        G.nodes[node]["layer"] = depth
-    pos = nx.multipartite_layout(G, subset_key="layer", align="horizontal")
-    # multipartite_layout grows downward; flip so callers sit at the top.
-    return {node: (x, -y) for node, (x, y) in pos.items()}
+def write_call_graph_html(file_details: Dict, title: str, output_file: Path) -> None:
+    """Write the call graph as one self-contained, interactive HTML page.
 
-
-def _get_graph_layout(G: nx.DiGraph) -> Dict:
-    """Lay out the call graph, best available method first.
-
-    dot (pygraphviz) > layered call-depth ranking > spring. A force-directed
-    layout has no notion of call direction, so it settles into a hairball;
-    ranking by depth is what makes a call graph readable.
+    The page lays nodes out by call depth and lets the reader search, hide
+    library and builtin calls (typically most of the graph), and click a
+    definition to see its callers, callees, signature, docstring and source.
+    Everything is inline - no network access, no dependencies.
     """
-    global _GRAPHVIZ_WARNED
-    try:
-        from networkx.drawing.nx_agraph import graphviz_layout
+    graph = file_details["file_info"]["entire_code_graph"]
+    if not graph["nodes"]:
+        return  # nothing to draw
 
-        return graphviz_layout(G, prog="dot")
-    except Exception:
-        if not _GRAPHVIZ_WARNED:
-            # Warn once per run, not once per file.
-            logging.warning(
-                "pygraphviz not available - using layered call-depth layout. "
-                "Install pygraphviz for dot's edge routing."
-            )
-            _GRAPHVIZ_WARNED = True
-    try:
-        return _layered_layout(G)
-    except Exception as e:
-        logging.warning(f"Layered layout failed ({e}); using spring layout")
-        # Seeded: spring_layout is randomised, so an unseeded call redrew every
-        # graph differently on each run and no PNG was reproducible.
-        return nx.spring_layout(G, seed=0)
-
-
-def _graph_palette() -> List[int]:
-    """Flat RGB palette: the semantic node colours plus a grey ramp for text."""
-    entries = [(255, 255, 255)]
-    for hex_colour, _ in GRAPH_NODE_STYLE.values():
-        entries.append(
-            tuple(int(hex_colour.lstrip("#")[i : i + 2], 16) for i in (0, 2, 4))
-        )
-    entries.append((134, 142, 150))  # node borders
-    # A grey ramp carries the antialiased labels and arrows.
-    entries += [(v, v, v) for v in range(0, 256, 5)]
-    flat: List[int] = []
-    for red, green, blue in entries[:256]:
-        flat += [red, green, blue]
-    return flat + [0] * (768 - len(flat))
-
-
-def quantize_png(path: Path) -> None:
-    """Re-encode a PNG as an indexed-colour image against a fixed palette.
-
-    Graph renders are line art on white using a handful of flat colours, which
-    is exactly what indexed PNG is for - far smaller than matplotlib's RGBA
-    output, and unlike 8-bit greyscale it keeps the colour coding that
-    distinguishes functions, classes and methods.
-
-    The palette is fixed rather than derived: an adaptive quantizer allocates
-    slots by pixel count, so a rare node type (three classes in a 422-node
-    graph) loses its hue to the antialiasing greys. Best-effort - a failure
-    leaves the original file untouched.
-    """
-    try:
-        from PIL import Image
-    except ImportError:
-        return
-    try:
-        palette_image = Image.new("P", (1, 1))
-        palette_image.putpalette(_graph_palette())
-        with Image.open(path) as image:
-            image.convert("RGB").quantize(
-                palette=palette_image, dither=Image.Dither.NONE
-            ).save(path, optimize=True)
-    except Exception as e:
-        logging.warning(f"Could not quantize {path.name}: {e}")
-
-
-def build_call_graph(file_details: Dict) -> nx.DiGraph:
-    """Rebuild the entire_code_graph dict as a networkx DiGraph."""
-    graph_type = "entire_code_graph"
     G = nx.DiGraph()
-    G.add_nodes_from(file_details["file_info"][graph_type]["nodes"])
-    for edge in file_details["file_info"][graph_type]["edges"]:
-        source, target = edge["source"], edge["target"]
-        if source in G.nodes and target in G.nodes:
-            G.add_edge(
-                source,
-                target,
-                **{
-                    k: v
-                    for k, v in edge.items()
-                    if k in ("target_inputs", "target_returns")
-                },
-            )
-    return G
+    G.add_nodes_from(graph["nodes"])
+    G.add_edges_from((edge["source"], edge["target"]) for edge in graph["edges"])
+    depth = _call_depth(G)
 
+    # Every definition in the file by qualified name; anything else is external.
+    definitions = {
+        name: ("function", info) for name, info in file_details["functions"].items()
+    }
+    for class_name, class_info in file_details["classes"].items():
+        definitions[class_name] = ("class", class_info)
+        for method_name, info in methods_of(class_info):
+            definitions[f"{class_name}.{method_name}"] = ("method", info)
 
-def create_code_graph(file_details: Dict, base_name: str, output_subdir: Path) -> None:
-    """Render the call graph as a full PNG plus an internals-only summary.
-
-    Library and builtin calls are typically most of the graph - 312 of 422
-    nodes for py2dataset.py itself - so they dominate the layout and bury the
-    module's own structure. Mirrors the .puml/.summary.puml split: the full
-    graph keeps everything, the summary drops external leaves.
-    """
-    G = build_call_graph(file_details)
-    if not G.nodes:
-        return  # nothing to draw; skip the blank PNG
-
-    # Anything the module does not define is external - a library or builtin
-    # call. Those are leaves and get styled down so the module's own structure
-    # stays legible.
-    resolver = CallResolver(file_details["functions"], file_details["classes"])
-    kinds = {node: resolver.kind(node) for node in G.nodes}
-    graph_type = "entire_code_graph"
-    _render_call_graph(G, kinds, output_subdir / f"{base_name}.{graph_type}.png")
-
-    # Built explicitly rather than with G.subgraph(): that stores the node
-    # filter as a set and, when the filter is much smaller than the graph,
-    # iterates the set instead of the graph - so node order came out
-    # hash-randomised and the summary PNG differed on every run.
-    internal = nx.DiGraph()
-    internal.add_nodes_from(node for node in G.nodes if kinds[node] != "external")
-    internal.add_edges_from(
-        (source, target, data)
-        for source, target, data in G.edges(data=True)
-        if kinds[source] != "external" and kinds[target] != "external"
-    )
-    # Only worth a second file when it actually differs from the full graph.
-    if internal.nodes and internal.number_of_nodes() < G.number_of_nodes():
-        _render_call_graph(
-            internal, kinds, output_subdir / f"{base_name}.{graph_type}.summary.png"
+    nodes = []
+    for name in graph["nodes"]:
+        kind, info = definitions.get(name, ("external", {}))
+        nodes.append(
+            {
+                "id": name,
+                "kind": kind,
+                "depth": depth[name],
+                "inputs": info.get(f"{kind}_inputs") or [],
+                "returns": list(dict.fromkeys(info.get(f"{kind}_returns") or [])),
+                "bases": info.get("class_inheritance") or [],
+                "doc": info.get(f"{kind}_docstring") or "",
+                "code": info.get(f"{kind}_code") or "",
+            }
         )
-
-
-def _render_call_graph(G: nx.DiGraph, kinds: Dict[str, str], output_file: Path) -> None:
-    """Draw one call graph to `output_file`."""
-    node_color = [GRAPH_NODE_STYLE[kinds[node]][0] for node in G.nodes]
-    node_size = [GRAPH_NODE_STYLE[kinds[node]][1] for node in G.nodes]
-
-    # Scale the canvas with the graph: a fixed 20x20 left small graphs stranded
-    # in white space and crushed large ones into an unreadable knot.
-    side = max(8, min(40, round(2.2 * math.sqrt(len(G.nodes)))))
-
-    # The figure must be closed on every path - a savefig failure used to leak
-    # a figure per file, which is what made long single-process runs grow.
-    fig = plt.figure(figsize=(side, side))
-    try:
-        pos = _get_graph_layout(G)
-        # Curving separates overlapping A->B / B->A pairs, but this networkx
-        # cannot curve edge *labels* to match - so curve only when labels are
-        # suppressed, and keep edges straight when they carry text.
-        label_edges = len(G.edges) <= GRAPH_EDGE_LABEL_MAX
-        nx.draw(
-            G,
-            pos,
-            with_labels=True,
-            font_weight="bold",
-            font_size=8,
-            node_shape="s",
-            node_color=node_color,
-            node_size=node_size,
-            edgecolors="#868E96",
-            linewidths=0.8,
-            width=1,
-            arrowsize=12,
-            connectionstyle="arc3,rad=0.0" if label_edges else "arc3,rad=0.12",
-        )
-        if label_edges:
-            edge_labels = {}
-            for source, target, data in G.edges(data=True):
-                label = []
-                if data.get("target_inputs"):
-                    label.append(f"Inputs: {', '.join(data['target_inputs'])}")
-                if data.get("target_returns"):
-                    label.append(f"\nReturns: {', '.join(data['target_returns'])}")
-                edge_labels[(source, target)] = "\n".join(label)
-            nx.draw_networkx_edge_labels(G, pos, edge_labels=edge_labels, font_size=6)
-        plt.savefig(output_file)
-        plt.close(fig)
-        quantize_png(output_file)
-    except Exception as e:
-        logging.error(f"Error saving graph {output_file.name}: {e}", exc_info=True)
-    finally:
-        plt.close(fig)
+    edges = [
+        {
+            "source": edge["source"],
+            "target": edge["target"],
+            "args": edge.get("target_inputs") or [],
+        }
+        for edge in graph["edges"]
+    ]
+    # "</" must not appear inside a <script> block.
+    data = json.dumps({"nodes": nodes, "edges": edges}).replace("</", "<\\/")
+    page = CALL_GRAPH_TEMPLATE.read_text(encoding="utf-8")
+    page = page.replace("__TITLE__", escape(title)).replace("/*DATA*/null", data)
+    output_file.write_text(page, encoding="utf-8")
 
 
 def save_python_data(
     file_details: dict, instruct_list: list, relative_path: Path, output_dir: str
 ) -> None:
     """Save per-file outputs: .instruct.json, .details.yaml, .code_details.yaml,
-    .puml and .summary.puml (PlantUML sources), and .entire_code_graph.png.
+    .puml and .summary.puml (PlantUML sources), and .entire_code_graph.html.
 
     Two diagrams are written per file: .puml renders every statement, and
     .summary.puml keeps only definitions, their signatures and their internal
@@ -590,7 +441,11 @@ def save_python_data(
         )
 
     try:
-        create_code_graph(file_details, base_name, output_subdir)
+        write_call_graph_html(
+            file_details,
+            base_name,
+            output_subdir / f"{base_name}.entire_code_graph.html",
+        )
     except Exception as e:
         logging.error(f"Error creating graph for {base_name}: {e}", exc_info=True)
 
@@ -1132,21 +987,6 @@ PUML_COLOR = {
     "raise": "#FFC9C9",
 }
 
-# Call-graph node styling, keyed by what the node is. Shares the diagram palette
-# so a graph PNG and its .puml read as the same colour language. External calls
-# are deliberately drab and small - they are leaves, not part of the module.
-GRAPH_NODE_STYLE = {
-    "function": (PUML_COLOR["function"], 900),
-    "class": (PUML_COLOR["class"], 1200),
-    "method": (PUML_COLOR["method"], 900),
-    "external": ("#E9ECEF", 350),
-}
-
-# Above this many edges, per-edge input/return labels stop being legible and
-# become a grey wash; the data is still in the .details.yaml either way.
-GRAPH_EDGE_LABEL_MAX = 40
-
-# todo6: a distinct arrow style per call type.
 # Keyed by what CallResolver says the callee is: (arrow, verb, activity color).
 PUML_CALL = {
     "function": ("-[#1971C2]->", "calls", "#DBE4FF"),

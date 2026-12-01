@@ -1,8 +1,6 @@
 # Core - required for dataset generation and PlantUML/graph output.
 # None of these need a model; py2dataset runs fully without --use_llm.
 networkx>=3.0
-matplotlib>=3.7          # 3.7 adds the text.parse_math rcParam used to keep
-                         # source labels out of the LaTeX mathtext parser
 PyYAML>=6.0
 GitPython>=3.1           # only used for --start <github url>
 
@@ -14,12 +12,8 @@ GitPython>=3.1           # only used for --start <github url>
 #   python -c "import llama_cpp.llama_cpp as c; print(c.llama_supports_gpu_offload())"
 llama-cpp-python>=0.3.0
 
-# Optional - hierarchical (dot) layout for the .entire_code_graph.png files.
-# Without it py2dataset falls back to a layered call-depth layout.
-# pygraphviz
-
 # Rendering .puml to PNG/SVG needs Java + plantuml.jar, not a Python package.
 # See render_puml.py --help.
 #
-# Tested with: networkx 3.2.1, matplotlib 3.8.3, PyYAML 6.0.1, GitPython 3.1.42,
+# Tested with: networkx 3.2.1, PyYAML 6.0.1, GitPython 3.1.42,
 #              llama-cpp-python 0.3.4 (cu124), Python 3.11.9
