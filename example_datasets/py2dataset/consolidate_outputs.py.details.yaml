@@ -1,0 +1,2015 @@
+file_info:
+    file_code: "#!/usr/bin/env python3\n\"\"\"\nconsolidate_outputs - Fold a py2dataset output tree into one JSONL per library.\n\npy2dataset writes one record set per source file: <name>.py.details.yaml (the\nstructured AST facts), <name>.py.instruct.json (question/answer rows, including\nthe model-written documentation) and the graph/diagram renders. Across a corpus\nsuch as algs/ that is tens of thousands of small files, and most of the bytes\nare PNG and HTML views. This script keeps the data and leaves the views behind:\none gzip-compressed JSONL per library, one record per analysed source file.\n\nRecord schema (one JSON object per line):\n    library, path, sha1, source, code, doc, dependencies, constants,\n    functions: [{name, inputs, defaults, returns, calls, call_inputs,\n                 variables, decorators, annotations, docstring, code}],\n    classes:   [{name, bases, attributes, variables, decorators, annotations,\n                 docstring, code, methods: [<function record>]}],\n    call_graph: {nodes, edges: [{source, target, target_inputs, target_returns}]},\n    summary_puml   (only when a sibling .summary.puml exists - v3 outputs)\n\n`doc` is the file_purpose answer: file_info.purpose when the details file\ncarries it, else the matching row of the .instruct.json. Older outputs stored\nlist fields as their repr strings; those are parsed back into lists.\n\nRecovery. Versions before 3.0 wrote YAML in the Windows locale encoding, so a\ndetails file is either cp1252 (decoded as such) or, when the source held a\ncharacter outside cp1252, cut off mid-write. The .instruct.json beside it was\nwritten ASCII-safe by json.dump, so its code and documentation survive; the\nstructure is then re-derived with py2dataset's own AST analysis. `source`\nrecords which path produced each record:\n    details              parsed from <name>.py.details.yaml\n    instruct+reanalysis  code and doc from .instruct.json, structure re-derived\n    instruct             code and doc only (source did not parse, e.g. Python 2)\n\nUsage:\n    python consolidate_outputs.py [options]\n    python consolidate_outputs.py --help    (lists every option)\n\"\"\"\n\nimport argparse\nimport ast\nimport gzip\nimport hashlib\nimport json\nimport logging\nimport os\nimport sys\nimport time\nfrom concurrent.futures import ProcessPoolExecutor, as_completed\nfrom datetime import datetime, timezone\nfrom pathlib import Path\nfrom typing import Any, Dict, List, Optional, Tuple\n\nimport yaml\n\n# libyaml is several times faster than the pure-Python loader and the corpus\n# is gigabytes of YAML; fall back silently when the binding is absent.\nYAML_LOADER = getattr(yaml, \"CSafeLoader\", yaml.SafeLoader)\n\nDEFAULT_PURPOSE_PREFIX = \"I) Describe the Purpose\"\nMEMBER_FIELDS = (\n    \"inputs\",\n    \"defaults\",\n    \"returns\",\n    \"calls\",\n    \"call_inputs\",\n    \"variables\",\n    \"decorators\",\n    \"annotations\",\n    \"docstring\",\n    \"code\",\n)\nCOUNTERS = (\n    \"files\",\n    \"records\",\n    \"from_details\",\n    \"recovered_reanalyzed\",\n    \"recovered_code_only\",\n    \"with_doc\",\n    \"functions\",\n    \"methods\",\n    \"classes\",\n    \"code_bytes\",\n    \"doc_chars\",\n    \"output_bytes\",\n)\n\nlogging.basicConfig(level=logging.INFO, format=\"%(message)s\")\n\n\n# ============================================================\n# Field normalisation\n# ============================================================\n\n\ndef as_list(value: Any) -> List:\n    \"\"\"Return `value` as a list, parsing the repr strings older outputs stored.\"\"\"\n    if value is None:\n        return []\n    if isinstance(value, (list, tuple)):\n        return list(value)\n    if isinstance(value, str):\n        text = value.strip()\n        if text.startswith(\"[\") and text.endswith(\"]\"):\n            try:\n                parsed = ast.literal_eval(text)\n                if isinstance(parsed, (list, tuple)):\n                    return list(parsed)\n            except (ValueError, SyntaxError):\n                pass\n        return [text] if text else []\n    return [value]\n\n\ndef as_dict(value: Any) -> Dict:\n    \"\"\"Return `value` as a dict, parsing the repr strings older outputs stored.\"\"\"\n    if isinstance(value, dict):\n        return value\n    if isinstance(value, str) and value.strip().startswith(\"{\"):\n        try:\n            parsed = ast.literal_eval(value.strip())\n            if isinstance(parsed, dict):\n                return parsed\n        except (ValueError, SyntaxError):\n            pass\n    return {}\n\n\ndef as_text(value: Any) -> str:\n    return value if isinstance(value, str) else (\"\" if value is None else str(value))\n\n\ndef member_record(name: str, prefix: str, info: Dict) -> Dict:\n    \"\"\"Normalise a function/method/class detail dict into the record schema.\"\"\"\n    record: Dict[str, Any] = {\"name\": name}\n    for field in MEMBER_FIELDS:\n        value = info.get(f\"{prefix}_{field}\")\n        if field == \"call_inputs\":\n            record[field] = as_dict(value)\n        elif field in (\"docstring\", \"code\"):\n            record[field] = as_text(value)\n        else:\n            record[field] = as_list(value)\n    return record\n\n\ndef class_record(name: str, info: Dict) -> Dict:\n    \"\"\"Class record: class-level fields plus one member record per method.\"\"\"\n    record = member_record(name, \"class\", info)\n    for field in (\"inputs\", \"defaults\"):  # meaningless for a class body\n        record.pop(field, None)\n    record[\"bases\"] = as_list(info.get(\"class_inheritance\"))\n    record[\"attributes\"] = as_list(info.get(\"class_attributes\"))\n    record[\"methods\"] = [\n        member_record(key[len(\"class_method_\") :], \"method\", method_info)\n        for key, method_info in info.items()\n        if key.startswith(\"class_method_\") and isinstance(method_info, dict)\n    ]\n    return record\n\n\n# ============================================================\n# Loading and recovery\n# ============================================================\n\n\ndef load_details(path: Path) -> Dict:\n    \"\"\"Parse a details.yaml, accepting the cp1252 encoding older versions wrote.\"\"\"\n    raw = path.read_bytes()\n    try:\n        text = raw.decode(\"utf-8\")\n    except UnicodeDecodeError:\n        text = raw.decode(\"cp1252\", errors=\"replace\")\n    details = yaml.load(text, Loader=YAML_LOADER)\n    if not isinstance(details, dict) or \"file_info\" not in details:\n        raise ValueError(\"no file_info mapping\")\n    return details\n\n\ndef read_instruct(instruct_path: Path) -> List[Dict]:\n    if not instruct_path.is_file():\n        return []\n    try:\n        rows = json.loads(instruct_path.read_text(encoding=\"utf-8\"))\n    except (OSError, ValueError):\n        return []\n    if not isinstance(rows, list):\n        return []\n    return [row for row in rows if isinstance(row, dict)]\n\n\ndef find_doc(file_info: Dict, rows: List[Dict], purpose_prefix: str) -> str:\n    \"\"\"The file_purpose answer: from file_info when present, else the instruct row.\"\"\"\n    doc = file_info.get(\"purpose\")\n    if isinstance(doc, str) and doc.strip():\n        return doc.strip()\n    for row in rows:\n        if as_text(row.get(\"instruction\")).startswith(purpose_prefix):\n            return as_text(row.get(\"output\")).strip()\n    return \"\"\n\n\ndef strip_fence(text: str) -> str:\n    \"\"\"Undo the ```python fence the instruct rows wrap their input in.\"\"\"\n    if text.startswith(\"```\"):\n        newline = text.find(\"\\n\")\n        text = text[newline + 1 :] if newline != -1 else \"\"\n        if text.endswith(\"\\n```\"):\n            text = text[: -len(\"\\n```\")]\n        elif text.endswith(\"```\"):\n            text = text[: -len(\"```\")]\n    return text\n\n\n_ANALYZER: Any = None\n\n\ndef _analyzer() -> Any:\n    \"\"\"py2dataset's own AST analysis, imported lazily (it pulls in matplotlib).\"\"\"\n    global _ANALYZER\n    if _ANALYZER is None:\n        sys.path.insert(0, str(Path(__file__).resolve().parent))\n        try:\n            import py2dataset\n\n            _ANALYZER = py2dataset\n        except Exception:\n            _ANALYZER = False\n    return _ANALYZER or None\n\n\ndef reanalyze(code: str) -> Optional[Dict]:\n    \"\"\"Re-derive functions, classes and the call graph from source with py2dataset.\"\"\"\n    module = _analyzer()\n    if module is None:\n        return None\n    try:\n        tree = ast.parse(code)\n        visitor = module.CodeVisitor(code, tree)\n        visitor.analyze()\n        graph = module.code_graph(\n            visitor.file_info[\"file_summary\"],\n            module.CallResolver(visitor.functions, visitor.classes),\n        )\n    except Exception:  # Python 2 syntax, or anything else the analyser rejects\n        return None\n    return {\n        \"file_info\": {\n            \"file_dependencies\": visitor.file_info[\"file_dependencies\"],\n            \"file_constants\": visitor.file_info[\"file_constants\"],\n            \"entire_code_graph\": graph,\n        },\n        \"functions\": visitor.functions,\n        \"classes\": visitor.classes,\n    }\n\n\ndef recover_from_instruct(\n    rows: List[Dict], purpose_prefix: str\n) -> Tuple[Optional[Dict], str]:\n    \"\"\"Rebuild a details-shaped dict from the instruct rows. Returns (details, source).\"\"\"\n    # File-level rows carry the whole file as their input; function and method\n    # rows carry a fragment of it, so the longest input is the file.\n    longest = max((as_text(row.get(\"input\")) for row in rows), key=len, default=\"\")\n    code = strip_fence(longest)\n    if not code.strip():\n        return None, \"\"\n    details = reanalyze(code)\n    source = \"instruct+reanalysis\" if details else \"instruct\"\n    details = details or {\"file_info\": {}, \"functions\": {}, \"classes\": {}}\n    details[\"file_info\"][\"file_code\"] = code\n    details[\"file_info\"][\"purpose\"] = find_doc({}, rows, purpose_prefix)\n    return details, source\n\n\n# ============================================================\n# Per-library worker\n# ============================================================\n\n\ndef build_record(\n    library: str, rel_path: str, details: Dict, doc: str, source: str\n) -> Dict:\n    file_info = details.get(\"file_info\") or {}\n    code = as_text(file_info.get(\"file_code\"))\n    graph = file_info.get(\"entire_code_graph\") or {}\n    return {\n        \"library\": library,\n        \"path\": rel_path,\n        \"sha1\": hashlib.sha1(code.encode(\"utf-8\")).hexdigest(),\n        \"source\": source,\n        \"code\": code,\n        \"doc\": doc,\n        \"dependencies\": as_list(file_info.get(\"file_dependencies\")),\n        \"constants\": as_list(file_info.get(\"file_constants\")),\n        \"functions\": [\n            member_record(name, \"function\", info)\n            for name, info in (details.get(\"functions\") or {}).items()\n            if isinstance(info, dict)\n        ],\n        \"classes\": [\n            class_record(name, info)\n            for name, info in (details.get(\"classes\") or {}).items()\n            if isinstance(info, dict)\n        ],\n        \"call_graph\": {\n            \"nodes\": list(graph.get(\"nodes\") or []),\n            \"edges\": list(graph.get(\"edges\") or []),\n        },\n    }\n\n\ndef consolidate_library(\n    root: str, library: str, output_dir: str, purpose_prefix: str\n) -> Dict:\n    \"\"\"Write <library>.jsonl.gz from every *.details.yaml under root/library.\"\"\"\n    started = time.time()\n    lib_dir = Path(root) / library\n    out_path = Path(output_dir) / f\"{library}.jsonl.gz\"\n    stats: Dict[str, Any] = {\"library\": library, \"output\": out_path.name}\n    stats.update({key: 0 for key in COUNTERS})\n    stats[\"failures\"] = []\n    details_files = sorted(lib_dir.rglob(\"*.details.yaml\"))\n    stats[\"files\"] = len(details_files)\n\n    with gzip.open(out_path, \"wt\", encoding=\"utf-8\", compresslevel=6) as out:\n        for details_path in details_files:\n            source_name = details_path.name[: -len(\".details.yaml\")]  # foo.py\n            rel_path = (\n                (details_path.parent / source_name).relative_to(lib_dir).as_posix()\n            )\n            instruct_path = details_path.with_name(f\"{source_name}.instruct.json\")\n            rows: List[Dict] = []\n            source = \"details\"\n            try:\n                details = load_details(details_path)\n            except Exception as e:\n                rows = read_instruct(instruct_path)\n                details, source = recover_from_instruct(rows, purpose_prefix)\n                if details is None:\n                    stats[\"failures\"].append(\n                        {\"path\": rel_path, \"error\": str(e).splitlines()[0][:200]}\n                    )\n                    continue\n\n            file_info = details.get(\"file_info\") or {}\n            if not str(file_info.get(\"purpose\") or \"\").strip() and not rows:\n                rows = read_instruct(instruct_path)\n            doc = find_doc(file_info, rows, purpose_prefix)\n            record = build_record(library, rel_path, details, doc, source)\n            summary_puml = details_path.with_name(f\"{source_name}.summary.puml\")\n            if summary_puml.is_file():\n                record[\"summary_puml\"] = summary_puml.read_text(encoding=\"utf-8\")\n\n            out.write(json.dumps(record, ensure_ascii=False) + \"\\n\")\n            stats[\"records\"] += 1\n            stats[\n                {\n                    \"details\": \"from_details\",\n                    \"instruct+reanalysis\": \"recovered_reanalyzed\",\n                    \"instruct\": \"recovered_code_only\",\n                }[source]\n            ] += 1\n            stats[\"with_doc\"] += bool(doc)\n            stats[\"functions\"] += len(record[\"functions\"])\n            stats[\"classes\"] += len(record[\"classes\"])\n            stats[\"methods\"] += sum(len(c[\"methods\"]) for c in record[\"classes\"])\n            stats[\"code_bytes\"] += len(record[\"code\"].encode(\"utf-8\"))\n            stats[\"doc_chars\"] += len(doc)\n\n    stats[\"output_bytes\"] = out_path.stat().st_size\n    stats[\"seconds\"] = round(time.time() - started, 1)\n    return stats\n\n\n# ============================================================\n# CLI\n# ============================================================\n\n\n# (name, default, help). A bool default makes a flag; anything else takes a value.\nCLI_OPTIONS = (\n    (\n        \"root\",\n        \"./algs/\",\n        \"Output tree to consolidate; each top-level directory is one library.\",\n    ),\n    (\"output_dir\", \"./consolidated/\", \"Where <library>.jsonl.gz and manifest.json go.\"),\n    (\n        \"questions_pathname\",\n        \"./py2dataset_questions.json\",\n        \"Questions file, used to recognise the documentation row.\",\n    ),\n    (\"libs\", \"\", \"Comma-separated libraries to process. Default: all.\"),\n    (\"workers\", \"\", \"Libraries processed in parallel. Default: CPU count.\"),\n    (\"quiet\", False, \"Limit logging.\"),\n)\n\n\ndef parse_args(argv: List[str]) -> Dict:\n    \"\"\"Parse CLI arguments. A path may span several words (unquoted spaces).\"\"\"\n    parser = argparse.ArgumentParser(\n        description=\"Fold a py2dataset output tree into one JSONL per library.\",\n        allow_abbrev=False,\n    )\n    for name, default, help_text in CLI_OPTIONS:\n        if isinstance(default, bool):\n            parser.add_argument(f\"--{name}\", action=\"store_true\", help=help_text)\n        else:\n            parser.add_argument(\n                f\"--{name}\",\n                nargs=\"+\",\n                default=[default],\n                metavar=\"VALUE\",\n                help=f\"{help_text} Default: {default}\" if default else help_text,\n            )\n    return {\n        name: \" \".join(value).strip('\"') if isinstance(value, list) else value\n        for name, value in vars(parser.parse_args(argv[1:])).items()\n    }\n\n\ndef purpose_prefix_from(questions_pathname: str) -> str:\n    \"\"\"Text of the file_purpose question up to {filename}, or the historic default.\"\"\"\n    try:\n        questions = json.loads(Path(questions_pathname).read_text(encoding=\"utf-8\"))\n        for question in questions:\n            if question.get(\"id\") == \"file_purpose\":\n                return str(question[\"text\"]).split(\"{filename}\")[0]\n    except (OSError, ValueError, KeyError, AttributeError, TypeError):\n        pass\n    return DEFAULT_PURPOSE_PREFIX\n\n\ndef _log_library(stats: Dict) -> None:\n    if \"error\" in stats:\n        return\n    recovered = stats[\"recovered_reanalyzed\"] + stats[\"recovered_code_only\"]\n    logging.info(\n        f\"{stats['library']}: {stats['records']}/{stats['files']} files, \"\n        f\"{stats['with_doc']} with doc, {stats['functions'] + stats['methods']} \"\n        f\"functions+methods, {stats['classes']} classes, \"\n        f\"{stats['output_bytes'] / 1e6:.1f} MB, {stats['seconds']}s\"\n        + (f\", {recovered} recovered from instruct\" if recovered else \"\")\n        + (f\", {len(stats['failures'])} FAILED\" if stats[\"failures\"] else \"\")\n    )\n\n\ndef main() -> None:\n    params = parse_args(sys.argv)\n    if params[\"quiet\"]:\n        logging.getLogger().setLevel(logging.WARNING)\n\n    root = Path(params[\"root\"])\n    if not root.is_dir():\n        logging.error(f\"Not a directory: {root}\")\n        sys.exit(1)\n    libraries = sorted(d.name for d in root.iterdir() if d.is_dir())\n    if params[\"libs\"]:\n        wanted = [name.strip() for name in params[\"libs\"].split(\",\") if name.strip()]\n        missing = [name for name in wanted if name not in libraries]\n        if missing:\n            logging.error(f\"Not under {root}: {', '.join(missing)}\")\n            sys.exit(1)\n        libraries = wanted\n    if not libraries:\n        logging.error(f\"No library directories under {root}\")\n        sys.exit(1)\n\n    output_dir = Path(params[\"output_dir\"])\n    output_dir.mkdir(parents=True, exist_ok=True)\n    purpose_prefix = purpose_prefix_from(params[\"questions_pathname\"])\n    requested = int(params[\"workers\"] or os.cpu_count() or 1)\n    workers = max(1, min(requested, len(libraries)))\n    loader = \"libyaml\" if YAML_LOADER is not yaml.SafeLoader else \"pure-Python yaml\"\n    logging.info(\n        f\"Consolidating {len(libraries)} libraries from {root} into {output_dir} \"\n        f\"({workers} workers, {loader})\"\n    )\n\n    started = time.time()\n    results: List[Dict] = []\n    if workers == 1:\n        for library in libraries:\n            results.append(\n                consolidate_library(str(root), library, str(output_dir), purpose_prefix)\n            )\n            _log_library(results[-1])\n    else:\n        with ProcessPoolExecutor(max_workers=workers) as pool:\n            futures = {\n                pool.submit(\n                    consolidate_library,\n                    str(root),\n                    library,\n                    str(output_dir),\n                    purpose_prefix,\n                ): library\n                for library in libraries\n            }\n            for future in as_completed(futures):\n                try:\n                    stats = future.result()\n                except Exception as e:  # report and keep going\n                    stats = {\"library\": futures[future], \"error\": str(e), \"records\": 0}\n                    logging.error(f\"{stats['library']}: FAILED - {e}\")\n                results.append(stats)\n                _log_library(stats)\n\n    results.sort(key=lambda s: s[\"library\"])\n    totals = {key: sum(s.get(key, 0) for s in results) for key in COUNTERS}\n    totals[\"failures\"] = sum(len(s.get(\"failures\", [])) for s in results)\n    totals[\"seconds\"] = round(time.time() - started, 1)\n    manifest = {\n        \"root\": str(root.resolve()),\n        \"created\": datetime.now(timezone.utc).isoformat(timespec=\"seconds\"),\n        \"schema\": \"consolidate_outputs v1\",\n        \"totals\": totals,\n        \"libraries\": results,\n    }\n    (output_dir / \"manifest.json\").write_text(\n        json.dumps(manifest, indent=2, ensure_ascii=False), encoding=\"utf-8\"\n    )\n    recovered = totals[\"recovered_reanalyzed\"] + totals[\"recovered_code_only\"]\n    logging.info(\n        f\"Done: {totals['records']:,} records from {totals['files']:,} files in \"\n        f\"{len(results)} libraries, {totals['with_doc']:,} with documentation, \"\n        f\"{recovered:,} recovered from instruct, {totals['failures']} failures, \"\n        f\"{totals['output_bytes'] / 1e9:.2f} GB written in {totals['seconds']}s. \"\n        f\"Manifest: {output_dir / 'manifest.json'}\"\n    )\n\n\nif __name__ == \"__main__\":\n    main()\n"
+    file_dependencies:
+    - argparse
+    - ast
+    - concurrent.futures
+    - datetime
+    - gzip
+    - hashlib
+    - json
+    - logging
+    - os
+    - pathlib
+    - py2dataset
+    - sys
+    - time
+    - typing
+    - yaml
+    file_functions:
+    - as_list
+    - as_dict
+    - as_text
+    - member_record
+    - class_record
+    - load_details
+    - read_instruct
+    - find_doc
+    - strip_fence
+    - _analyzer
+    - reanalyze
+    - recover_from_instruct
+    - build_record
+    - consolidate_library
+    - parse_args
+    - purpose_prefix_from
+    - _log_library
+    - main
+    file_classes: []
+    file_constants:
+    - YAML_LOADER=getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
+    - DEFAULT_PURPOSE_PREFIX='I) Describe the Purpose'
+    - MEMBER_FIELDS=('inputs', 'defaults', 'returns', 'calls', 'call_inputs', 'variables', 'decorators', 'annotations', 'docstring', 'code')
+    - COUNTERS=('files', 'records', 'from_details', 'recovered_reanalyzed', 'recovered_code_only', 'with_doc', 'functions', 'methods', 'classes', 'code_bytes', 'doc_chars', 'output_bytes')
+    - _ANALYZER=None
+    - 'CLI_OPTIONS=((''root'', ''./algs/'', ''Output tree to consolidate; each top-level directory is one library.''), (''output_dir'', ''./consolidated/'', ''Where <library>.jsonl.gz and manifest.json go.''), (''questions_pathname'', ''./py2dataset_questions.json'', ''Questions file, used to recognise the documentation row.''), (''libs'', '''', ''Comma-separated libraries to process. Default: all.''), (''workers'', '''', ''Libraries processed in parallel. Default: CPU count.''), (''quiet'', False, ''Limit logging.''))'
+    file_summary: '{dependencies: [argparse, ast, concurrent.futures, datetime, gzip, hashlib, json, logging, os, pathlib, py2dataset, sys, time, typing, yaml], function_defs: [{as_list: {inputs: [value], calls: [isinstance, list, value.strip, text.startswith, text.endswith, ast.literal_eval], call_inputs: {isinstance: [value, (list, tuple), str, parsed], list: [value, parsed], value.strip: [], text.startswith: [''[''], text.endswith: ['']''], ast.literal_eval: [text]}, returns: [[], list(value), list(parsed), [text] if text else [], [value]]}}, {as_dict: {inputs: [value], calls: [isinstance, value.strip().startswith, value.strip, ast.literal_eval], call_inputs: {isinstance: [value, dict, str, parsed], value.strip().startswith: [''{''], value.strip: [], ast.literal_eval: [value.strip()]}, returns: [value, parsed, {}]}}, {as_text: {inputs: [value], calls: [isinstance, str], call_inputs: {isinstance: [value, str], str: [value]}, returns: [value if isinstance(value, str) else '''' if value is None else str(value)]}}, {member_record: {inputs: [name, prefix, info], calls: [info.get, as_dict, as_text, as_list], call_inputs: {info.get: [f''{prefix}_{field}''], as_dict: [value], as_text: [value], as_list: [value]}, returns: [record]}}, {class_record: {inputs: [name, info], calls: [member_record, record.pop, as_list, info.get, len, info.items, key.startswith, isinstance], call_inputs: {member_record: [name, ''class'', info, key[len(''class_method_''):], ''method'', method_info], record.pop: [field, None], as_list: [info.get(''class_inheritance''), info.get(''class_attributes'')], info.get: [''class_inheritance'', ''class_attributes''], len: [''class_method_''], info.items: [], key.startswith: [''class_method_''], isinstance: [method_info, dict]}, returns: [record]}}, {load_details: {inputs: [path], calls: [path.read_bytes, raw.decode, yaml.load, isinstance, ValueError], call_inputs: {path.read_bytes: [], raw.decode: [''utf-8'', ''cp1252''], yaml.load: [text], isinstance: [details, dict], ValueError: [''no file_info mapping'']}, returns: [details]}}, {read_instruct: {inputs: [instruct_path], calls: [instruct_path.is_file, json.loads, instruct_path.read_text, isinstance], call_inputs: {instruct_path.is_file: [], json.loads: [instruct_path.read_text(encoding=''utf-8'')], instruct_path.read_text: [], isinstance: [rows, list, row, dict]}, returns: [[], [], [], [row for row in rows if isinstance(row, dict)]]}}, {find_doc: {inputs: [file_info, rows, purpose_prefix], calls: [file_info.get, isinstance, doc.strip, as_text(row.get(''instruction'')).startswith, as_text, row.get, as_text(row.get(''output'')).strip], call_inputs: {file_info.get: [''purpose''], isinstance: [doc, str], doc.strip: [], as_text(row.get(''instruction'')).startswith: [purpose_prefix], as_text: [row.get(''instruction''), row.get(''output'')], row.get: [''instruction'', ''output''], as_text(row.get(''output'')).strip: []}, returns: [doc.strip(), as_text(row.get(''output'')).strip(), '''']}}, {strip_fence: {inputs: [text], calls: [text.startswith, text.find, text.endswith, len], call_inputs: {text.startswith: [''```''], text.find: [''\\n''], text.endswith: [''\\n```'', ''```''], len: [''\\n```'', ''```'']}, returns: [text]}}, {_analyzer: {inputs: [], calls: [sys.path.insert, str, Path(__file__).resolve, Path], call_inputs: {sys.path.insert: [0, str(Path(__file__).resolve().parent)], str: [Path(__file__).resolve().parent], Path(__file__).resolve: [], Path: [__file__]}, returns: [_ANALYZER or None]}}, {reanalyze: {inputs: [code], calls: [_analyzer, ast.parse, module.CodeVisitor, visitor.analyze, module.code_graph, module.CallResolver], call_inputs: {_analyzer: [], ast.parse: [code], module.CodeVisitor: [code, tree], visitor.analyze: [], module.code_graph: [visitor.file_info[''file_summary''], module.CallResolver(visitor.functions, visitor.classes)], module.CallResolver: [visitor.functions, visitor.classes]}, returns: [None, None, {''file_info'': {''file_dependencies'': visitor.file_info[''file_dependencies''], ''file_constants'': visitor.file_info[''file_constants''], ''entire_code_graph'': graph}, ''functions'': visitor.functions, ''classes'': visitor.classes}]}}, {recover_from_instruct: {inputs: [rows, purpose_prefix], calls: [max, as_text, row.get, strip_fence, code.strip, reanalyze, find_doc], call_inputs: {max: [(as_text(row.get(''input'')) for row in rows)], as_text: [row.get(''input'')], row.get: [''input''], strip_fence: [longest], code.strip: [], reanalyze: [code], find_doc: [{}, rows, purpose_prefix]}, returns: [(None, ''''), (details, source)]}}, {build_record: {inputs: [library, rel_path, details, doc, source], calls: [details.get, as_text, file_info.get, hashlib.sha1(code.encode(''utf-8'')).hexdigest, hashlib.sha1, code.encode, as_list, member_record, (details.get(''functions'') or {}).items, isinstance, class_record, (details.get(''classes'') or {}).items, list, graph.get], call_inputs: {details.get: [''file_info'', ''functions'', ''classes''], as_text: [file_info.get(''file_code'')], file_info.get: [''file_code'', ''entire_code_graph'', ''file_dependencies'', ''file_constants''], hashlib.sha1(code.encode(''utf-8'')).hexdigest: [], hashlib.sha1: [code.encode(''utf-8'')], code.encode: [''utf-8''], as_list: [file_info.get(''file_dependencies''), file_info.get(''file_constants'')], member_record: [name, ''function'', info], (details.get(''functions'') or {}).items: [], isinstance: [info, dict], class_record: [name, info], (details.get(''classes'') or {}).items: [], list: [graph.get(''nodes'') or [], graph.get(''edges'') or []], graph.get: [''nodes'', ''edges'']}, returns: [{''library'': library, ''path'': rel_path, ''sha1'': hashlib.sha1(code.encode(''utf-8'')).hexdigest(), ''source'': source, ''code'': code, ''doc'': doc, ''dependencies'': as_list(file_info.get(''file_dependencies'')), ''constants'': as_list(file_info.get(''file_constants'')), ''functions'': [member_record(name, ''function'', info) for name, info in (details.get(''functions'') or {}).items() if isinstance(info, dict)], ''classes'': [class_record(name, info) for name, info in (details.get(''classes'') or {}).items() if isinstance(info, dict)], ''call_graph'': {''nodes'': list(graph.get(''nodes'') or []), ''edges'': list(graph.get(''edges'') or [])}}]}}, {consolidate_library: {inputs: [root, library, output_dir, purpose_prefix], calls: [time.time, Path, stats.update, sorted, lib_dir.rglob, len, gzip.open, (details_path.parent / source_name).relative_to(lib_dir).as_posix, (details_path.parent / source_name).relative_to, details_path.with_name, load_details, read_instruct, recover_from_instruct, stats[''failures''].append, str(e).splitlines, str, details.get, str(file_info.get(''purpose'') or '''').strip, file_info.get, find_doc, build_record, summary_puml.is_file, summary_puml.read_text, out.write, json.dumps, bool, sum, record[''code''].encode, out_path.stat, round], call_inputs: {time.time: [], Path: [root, output_dir], stats.update: [{key: 0 for key in COUNTERS}], sorted: [lib_dir.rglob(''*.details.yaml'')], lib_dir.rglob: [''*.details.yaml''], len: [details_files, ''.details.yaml'', record[''functions''], record[''classes''], c[''methods''], record[''code''].encode(''utf-8''), doc], gzip.open: [out_path, ''wt''], (details_path.parent / source_name).relative_to(lib_dir).as_posix: [], (details_path.parent / source_name).relative_to: [lib_dir], details_path.with_name: [f''{source_name}.instruct.json'', f''{source_name}.summary.puml''], load_details: [details_path], read_instruct: [instruct_path], recover_from_instruct: [rows, purpose_prefix], stats[''failures''].append: [{''path'': rel_path, ''error'': str(e).splitlines()[0][:200]}], str(e).splitlines: [], str: [e, file_info.get(''purpose'') or ''''], details.get: [''file_info''], str(file_info.get(''purpose'') or '''').strip: [], file_info.get: [''purpose''], find_doc: [file_info, rows, purpose_prefix], build_record: [library, rel_path, details, doc, source], summary_puml.is_file: [], summary_puml.read_text: [], out.write: [json.dumps(record, ensure_ascii=False) + ''\\n''], json.dumps: [record], bool: [doc], sum: [(len(c[''methods'']) for c in record[''classes''])], record[''code''].encode: [''utf-8''], out_path.stat: [], round: [time.time() - started, 1]}, returns: [stats]}}, {parse_args: {inputs: [argv], calls: [argparse.ArgumentParser, isinstance, parser.add_argument, '' ''.join(value).strip, '' ''.join, vars(parser.parse_args(argv[1:])).items, vars, parser.parse_args], call_inputs: {argparse.ArgumentParser: [], isinstance: [default, bool, value, list], parser.add_argument: [f''--{name}''], '' ''.join(value).strip: [''\''], '' ''.join: [value], vars(parser.parse_args(argv[1:])).items: [], vars: [parser.parse_args(argv[1:])], parser.parse_args: [argv[1:]]}, returns: [{name: '' ''.join(value).strip(''\'') if isinstance(value, list) else value for name, value in vars(parser.parse_args(argv[1:])).items()}]}}, {purpose_prefix_from: {inputs: [questions_pathname], calls: [json.loads, Path(questions_pathname).read_text, Path, question.get, str(question[''text'']).split, str], call_inputs: {json.loads: [Path(questions_pathname).read_text(encoding=''utf-8'')], Path(questions_pathname).read_text: [], Path: [questions_pathname], question.get: [''id''], str(question[''text'']).split: [''{filename}''], str: [question[''text'']]}, returns: [str(question[''text'']).split(''{filename}'')[0], DEFAULT_PURPOSE_PREFIX]}}, {_log_library: {inputs: [stats], calls: [logging.info, len], call_inputs: {logging.info: [f\{stats[''library'']}: {stats[''records'']}/{stats[''files'']} files, {stats[''with_doc'']} with doc, {stats[''functions''] + stats[''methods'']} functions+methods, {stats[''classes'']} classes, {stats[''output_bytes''] / 1000000.0:.1f} MB, {stats[''seconds'']}s\ + (f'', {recovered} recovered from instruct'' if recovered else '''') + (f\, {len(stats[''failures''])} FAILED\ if stats[''failures''] else '''')], len: [stats[''failures'']]}, returns: [None]}}, {main: {inputs: [], calls: [parse_args, logging.getLogger().setLevel, logging.getLogger, Path, root.is_dir, logging.error, sys.exit, sorted, root.iterdir, d.is_dir, name.strip, params[''libs''].split, '', ''.join, output_dir.mkdir, purpose_prefix_from, int, os.cpu_count, max, min, len, logging.info, time.time, results.append, consolidate_library, str, _log_library, ProcessPoolExecutor, pool.submit, as_completed, future.result, results.sort, sum, s.get, round, root.resolve, datetime.now(timezone.utc).isoformat, datetime.now, (output_dir / ''manifest.json'').write_text, json.dumps], call_inputs: {parse_args: [sys.argv], logging.getLogger().setLevel: [logging.WARNING], logging.getLogger: [], Path: [params[''root''], params[''output_dir'']], root.is_dir: [], logging.error: [f''Not a directory: {root}'', f\Not under {root}: {'', ''.join(missing)}\, f''No library directories under {root}'', f\{stats[''library'']}: FAILED - {e}\], sys.exit: [1], sorted: [(d.name for d in root.iterdir() if d.is_dir())], root.iterdir: [], d.is_dir: [], name.strip: [], params[''libs''].split: ['',''], '', ''.join: [missing], output_dir.mkdir: [], purpose_prefix_from: [params[''questions_pathname'']], int: [params[''workers''] or os.cpu_count() or 1], os.cpu_count: [], max: [1, min(requested, len(libraries))], min: [requested, len(libraries)], len: [libraries, s.get(''failures'', []), results], logging.info: [f''Consolidating {len(libraries)} libraries from {root} into {output_dir} ({workers} workers, {loader})'', f\Done: {totals[''records'']:,} records from {totals[''files'']:,} files in {len(results)} libraries, {totals[''with_doc'']:,} with documentation, {recovered:,} recovered from instruct, {totals[''failures'']} failures, {totals[''output_bytes''] / 1000000000.0:.2f} GB written in {totals[''seconds'']}s. Manifest: {output_dir / ''manifest.json''}\], time.time: [], results.append: [consolidate_library(str(root), library, str(output_dir), purpose_prefix), stats], consolidate_library: [str(root), library, str(output_dir), purpose_prefix], str: [root, output_dir, e, root.resolve()], _log_library: [results[-1], stats], ProcessPoolExecutor: [], pool.submit: [consolidate_library, str(root), library, str(output_dir), purpose_prefix], as_completed: [futures], future.result: [], results.sort: [], sum: [(s.get(key, 0) for s in results), (len(s.get(''failures'', [])) for s in results)], s.get: [key, 0, ''failures'', []], round: [time.time() - started, 1], root.resolve: [], datetime.now(timezone.utc).isoformat: [], datetime.now: [timezone.utc], (output_dir / ''manifest.json'').write_text: [json.dumps(manifest, indent=2, ensure_ascii=False)], json.dumps: [manifest]}, returns: []}}], class_defs: []}'
+    file_code_simplified: "import argparse\nimport ast\nimport gzip\nimport hashlib\nimport json\nimport logging\nimport os\nimport sys\nimport time\nfrom concurrent.futures import ProcessPoolExecutor, as_completed\nfrom datetime import datetime, timezone\nfrom pathlib import Path\nfrom typing import Any, Dict, List, Optional, Tuple\nimport yaml\nYAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)\nDEFAULT_PURPOSE_PREFIX = 'I) Describe the Purpose'\nMEMBER_FIELDS = ('inputs', 'defaults', 'returns', 'calls', 'call_inputs', 'variables', 'decorators', 'annotations', 'docstring', 'code')\nCOUNTERS = ('files', 'records', 'from_details', 'recovered_reanalyzed', 'recovered_code_only', 'with_doc', 'functions', 'methods', 'classes', 'code_bytes', 'doc_chars', 'output_bytes')\nlogging.basicConfig(level=logging.INFO, format='%(message)s')\n\ndef as_list(value: Any) -> List:\n    if value is None:\n        return []\n    if isinstance(value, (list, tuple)):\n        return list(value)\n    if isinstance(value, str):\n        text = value.strip()\n        if text.startswith('[') and text.endswith(']'):\n            try:\n                parsed = ast.literal_eval(text)\n                if isinstance(parsed, (list, tuple)):\n                    return list(parsed)\n            except (ValueError, SyntaxError):\n                pass\n        return [text] if text else []\n    return [value]\n\ndef as_dict(value: Any) -> Dict:\n    if isinstance(value, dict):\n        return value\n    if isinstance(value, str) and value.strip().startswith('{'):\n        try:\n            parsed = ast.literal_eval(value.strip())\n            if isinstance(parsed, dict):\n                return parsed\n        except (ValueError, SyntaxError):\n            pass\n    return {}\n\ndef as_text(value: Any) -> str:\n    return value if isinstance(value, str) else '' if value is None else str(value)\n\ndef member_record(name: str, prefix: str, info: Dict) -> Dict:\n    record: Dict[str, Any] = {'name': name}\n    for field in MEMBER_FIELDS:\n        value = info.get(f'{prefix}_{field}')\n        if field == 'call_inputs':\n            record[field] = as_dict(value)\n        elif field in ('docstring', 'code'):\n            record[field] = as_text(value)\n        else:\n            record[field] = as_list(value)\n    return record\n\ndef class_record(name: str, info: Dict) -> Dict:\n    record = member_record(name, 'class', info)\n    for field in ('inputs', 'defaults'):\n        record.pop(field, None)\n    record['bases'] = as_list(info.get('class_inheritance'))\n    record['attributes'] = as_list(info.get('class_attributes'))\n    record['methods'] = [member_record(key[len('class_method_'):], 'method', method_info) for key, method_info in info.items() if key.startswith('class_method_') and isinstance(method_info, dict)]\n    return record\n\ndef load_details(path: Path) -> Dict:\n    raw = path.read_bytes()\n    try:\n        text = raw.decode('utf-8')\n    except UnicodeDecodeError:\n        text = raw.decode('cp1252', errors='replace')\n    details = yaml.load(text, Loader=YAML_LOADER)\n    if not isinstance(details, dict) or 'file_info' not in details:\n        raise ValueError('no file_info mapping')\n    return details\n\ndef read_instruct(instruct_path: Path) -> List[Dict]:\n    if not instruct_path.is_file():\n        return []\n    try:\n        rows = json.loads(instruct_path.read_text(encoding='utf-8'))\n    except (OSError, ValueError):\n        return []\n    if not isinstance(rows, list):\n        return []\n    return [row for row in rows if isinstance(row, dict)]\n\ndef find_doc(file_info: Dict, rows: List[Dict], purpose_prefix: str) -> str:\n    doc = file_info.get('purpose')\n    if isinstance(doc, str) and doc.strip():\n        return doc.strip()\n    for row in rows:\n        if as_text(row.get('instruction')).startswith(purpose_prefix):\n            return as_text(row.get('output')).strip()\n    return ''\n\ndef strip_fence(text: str) -> str:\n    if text.startswith('```'):\n        newline = text.find('\\n')\n        text = text[newline + 1:] if newline != -1 else ''\n        if text.endswith('\\n```'):\n            text = text[:-len('\\n```')]\n        elif text.endswith('```'):\n            text = text[:-len('```')]\n    return text\n_ANALYZER: Any = None\n\ndef _analyzer() -> Any:\n    global _ANALYZER\n    if _ANALYZER is None:\n        sys.path.insert(0, str(Path(__file__).resolve().parent))\n        try:\n            import py2dataset\n            _ANALYZER = py2dataset\n        except Exception:\n            _ANALYZER = False\n    return _ANALYZER or None\n\ndef reanalyze(code: str) -> Optional[Dict]:\n    module = _analyzer()\n    if module is None:\n        return None\n    try:\n        tree = ast.parse(code)\n        visitor = module.CodeVisitor(code, tree)\n        visitor.analyze()\n        graph = module.code_graph(visitor.file_info['file_summary'], module.CallResolver(visitor.functions, visitor.classes))\n    except Exception:\n        return None\n    return {'file_info': {'file_dependencies': visitor.file_info['file_dependencies'], 'file_constants': visitor.file_info['file_constants'], 'entire_code_graph': graph}, 'functions': visitor.functions, 'classes': visitor.classes}\n\ndef recover_from_instruct(rows: List[Dict], purpose_prefix: str) -> Tuple[Optional[Dict], str]:\n    longest = max((as_text(row.get('input')) for row in rows), key=len, default='')\n    code = strip_fence(longest)\n    if not code.strip():\n        return (None, '')\n    details = reanalyze(code)\n    source = 'instruct+reanalysis' if details else 'instruct'\n    details = details or {'file_info': {}, 'functions': {}, 'classes': {}}\n    details['file_info']['file_code'] = code\n    details['file_info']['purpose'] = find_doc({}, rows, purpose_prefix)\n    return (details, source)\n\ndef build_record(library: str, rel_path: str, details: Dict, doc: str, source: str) -> Dict:\n    file_info = details.get('file_info') or {}\n    code = as_text(file_info.get('file_code'))\n    graph = file_info.get('entire_code_graph') or {}\n    return {'library': library, 'path': rel_path, 'sha1': hashlib.sha1(code.encode('utf-8')).hexdigest(), 'source': source, 'code': code, 'doc': doc, 'dependencies': as_list(file_info.get('file_dependencies')), 'constants': as_list(file_info.get('file_constants')), 'functions': [member_record(name, 'function', info) for name, info in (details.get('functions') or {}).items() if isinstance(info, dict)], 'classes': [class_record(name, info) for name, info in (details.get('classes') or {}).items() if isinstance(info, dict)], 'call_graph': {'nodes': list(graph.get('nodes') or []), 'edges': list(graph.get('edges') or [])}}\n\ndef consolidate_library(root: str, library: str, output_dir: str, purpose_prefix: str) -> Dict:\n    started = time.time()\n    lib_dir = Path(root) / library\n    out_path = Path(output_dir) / f'{library}.jsonl.gz'\n    stats: Dict[str, Any] = {'library': library, 'output': out_path.name}\n    stats.update({key: 0 for key in COUNTERS})\n    stats['failures'] = []\n    details_files = sorted(lib_dir.rglob('*.details.yaml'))\n    stats['files'] = len(details_files)\n    with gzip.open(out_path, 'wt', encoding='utf-8', compresslevel=6) as out:\n        for details_path in details_files:\n            source_name = details_path.name[:-len('.details.yaml')]\n            rel_path = (details_path.parent / source_name).relative_to(lib_dir).as_posix()\n            instruct_path = details_path.with_name(f'{source_name}.instruct.json')\n            rows: List[Dict] = []\n            source = 'details'\n            try:\n                details = load_details(details_path)\n            except Exception as e:\n                rows = read_instruct(instruct_path)\n                details, source = recover_from_instruct(rows, purpose_prefix)\n                if details is None:\n                    stats['failures'].append({'path': rel_path, 'error': str(e).splitlines()[0][:200]})\n                    continue\n            file_info = details.get('file_info') or {}\n            if not str(file_info.get('purpose') or '').strip() and (not rows):\n                rows = read_instruct(instruct_path)\n            doc = find_doc(file_info, rows, purpose_prefix)\n            record = build_record(library, rel_path, details, doc, source)\n            summary_puml = details_path.with_name(f'{source_name}.summary.puml')\n            if summary_puml.is_file():\n                record['summary_puml'] = summary_puml.read_text(encoding='utf-8')\n            out.write(json.dumps(record, ensure_ascii=False) + '\\n')\n            stats['records'] += 1\n            stats[{'details': 'from_details', 'instruct+reanalysis': 'recovered_reanalyzed', 'instruct': 'recovered_code_only'}[source]] += 1\n            stats['with_doc'] += bool(doc)\n            stats['functions'] += len(record['functions'])\n            stats['classes'] += len(record['classes'])\n            stats['methods'] += sum((len(c['methods']) for c in record['classes']))\n            stats['code_bytes'] += len(record['code'].encode('utf-8'))\n            stats['doc_chars'] += len(doc)\n    stats['output_bytes'] = out_path.stat().st_size\n    stats['seconds'] = round(time.time() - started, 1)\n    return stats\nCLI_OPTIONS = (('root', './algs/', 'Output tree to consolidate; each top-level directory is one library.'), ('output_dir', './consolidated/', 'Where <library>.jsonl.gz and manifest.json go.'), ('questions_pathname', './py2dataset_questions.json', 'Questions file, used to recognise the documentation row.'), ('libs', '', 'Comma-separated libraries to process. Default: all.'), ('workers', '', 'Libraries processed in parallel. Default: CPU count.'), ('quiet', False, 'Limit logging.'))\n\ndef parse_args(argv: List[str]) -> Dict:\n    parser = argparse.ArgumentParser(description='Fold a py2dataset output tree into one JSONL per library.', allow_abbrev=False)\n    for name, default, help_text in CLI_OPTIONS:\n        if isinstance(default, bool):\n            parser.add_argument(f'--{name}', action='store_true', help=help_text)\n        else:\n            parser.add_argument(f'--{name}', nargs='+', default=[default], metavar='VALUE', help=f'{help_text} Default: {default}' if default else help_text)\n    return {name: ' '.join(value).strip('\"') if isinstance(value, list) else value for name, value in vars(parser.parse_args(argv[1:])).items()}\n\ndef purpose_prefix_from(questions_pathname: str) -> str:\n    try:\n        questions = json.loads(Path(questions_pathname).read_text(encoding='utf-8'))\n        for question in questions:\n            if question.get('id') == 'file_purpose':\n                return str(question['text']).split('{filename}')[0]\n    except (OSError, ValueError, KeyError, AttributeError, TypeError):\n        pass\n    return DEFAULT_PURPOSE_PREFIX\n\ndef _log_library(stats: Dict) -> None:\n    if 'error' in stats:\n        return\n    recovered = stats['recovered_reanalyzed'] + stats['recovered_code_only']\n    logging.info(f\"{stats['library']}: {stats['records']}/{stats['files']} files, {stats['with_doc']} with doc, {stats['functions'] + stats['methods']} functions+methods, {stats['classes']} classes, {stats['output_bytes'] / 1000000.0:.1f} MB, {stats['seconds']}s\" + (f', {recovered} recovered from instruct' if recovered else '') + (f\", {len(stats['failures'])} FAILED\" if stats['failures'] else ''))\n\ndef main() -> None:\n    params = parse_args(sys.argv)\n    if params['quiet']:\n        logging.getLogger().setLevel(logging.WARNING)\n    root = Path(params['root'])\n    if not root.is_dir():\n        logging.error(f'Not a directory: {root}')\n        sys.exit(1)\n    libraries = sorted((d.name for d in root.iterdir() if d.is_dir()))\n    if params['libs']:\n        wanted = [name.strip() for name in params['libs'].split(',') if name.strip()]\n        missing = [name for name in wanted if name not in libraries]\n        if missing:\n            logging.error(f\"Not under {root}: {', '.join(missing)}\")\n            sys.exit(1)\n        libraries = wanted\n    if not libraries:\n        logging.error(f'No library directories under {root}')\n        sys.exit(1)\n    output_dir = Path(params['output_dir'])\n    output_dir.mkdir(parents=True, exist_ok=True)\n    purpose_prefix = purpose_prefix_from(params['questions_pathname'])\n    requested = int(params['workers'] or os.cpu_count() or 1)\n    workers = max(1, min(requested, len(libraries)))\n    loader = 'libyaml' if YAML_LOADER is not yaml.SafeLoader else 'pure-Python yaml'\n    logging.info(f'Consolidating {len(libraries)} libraries from {root} into {output_dir} ({workers} workers, {loader})')\n    started = time.time()\n    results: List[Dict] = []\n    if workers == 1:\n        for library in libraries:\n            results.append(consolidate_library(str(root), library, str(output_dir), purpose_prefix))\n            _log_library(results[-1])\n    else:\n        with ProcessPoolExecutor(max_workers=workers) as pool:\n            futures = {pool.submit(consolidate_library, str(root), library, str(output_dir), purpose_prefix): library for library in libraries}\n            for future in as_completed(futures):\n                try:\n                    stats = future.result()\n                except Exception as e:\n                    stats = {'library': futures[future], 'error': str(e), 'records': 0}\n                    logging.error(f\"{stats['library']}: FAILED - {e}\")\n                results.append(stats)\n                _log_library(stats)\n    results.sort(key=lambda s: s['library'])\n    totals = {key: sum((s.get(key, 0) for s in results)) for key in COUNTERS}\n    totals['failures'] = sum((len(s.get('failures', [])) for s in results))\n    totals['seconds'] = round(time.time() - started, 1)\n    manifest = {'root': str(root.resolve()), 'created': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'schema': 'consolidate_outputs v1', 'totals': totals, 'libraries': results}\n    (output_dir / 'manifest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding='utf-8')\n    recovered = totals['recovered_reanalyzed'] + totals['recovered_code_only']\n    logging.info(f\"Done: {totals['records']:,} records from {totals['files']:,} files in {len(results)} libraries, {totals['with_doc']:,} with documentation, {recovered:,} recovered from instruct, {totals['failures']} failures, {totals['output_bytes'] / 1000000000.0:.2f} GB written in {totals['seconds']}s. Manifest: {output_dir / 'manifest.json'}\")\nif __name__ == '__main__':\n    main()"
+    entire_code_graph:
+        nodes:
+        - as_list
+        - as_dict
+        - as_text
+        - member_record
+        - class_record
+        - load_details
+        - read_instruct
+        - find_doc
+        - strip_fence
+        - _analyzer
+        - reanalyze
+        - recover_from_instruct
+        - build_record
+        - consolidate_library
+        - parse_args
+        - purpose_prefix_from
+        - _log_library
+        - main
+        - isinstance
+        - list
+        - value.strip
+        - text.startswith
+        - text.endswith
+        - ast.literal_eval
+        - value.strip().startswith
+        - str
+        - info.get
+        - record.pop
+        - len
+        - info.items
+        - key.startswith
+        - path.read_bytes
+        - raw.decode
+        - yaml.load
+        - ValueError
+        - instruct_path.is_file
+        - json.loads
+        - instruct_path.read_text
+        - file_info.get
+        - doc.strip
+        - as_text(row.get('instruction')).startswith
+        - row.get
+        - as_text(row.get('output')).strip
+        - text.find
+        - sys.path.insert
+        - Path(__file__).resolve
+        - Path
+        - ast.parse
+        - module.CodeVisitor
+        - visitor.analyze
+        - module.code_graph
+        - module.CallResolver
+        - max
+        - code.strip
+        - details.get
+        - hashlib.sha1(code.encode('utf-8')).hexdigest
+        - hashlib.sha1
+        - code.encode
+        - (details.get('functions') or {}).items
+        - (details.get('classes') or {}).items
+        - graph.get
+        - time.time
+        - stats.update
+        - sorted
+        - lib_dir.rglob
+        - gzip.open
+        - (details_path.parent / source_name).relative_to(lib_dir).as_posix
+        - (details_path.parent / source_name).relative_to
+        - details_path.with_name
+        - stats['failures'].append
+        - str(e).splitlines
+        - str(file_info.get('purpose') or '').strip
+        - summary_puml.is_file
+        - summary_puml.read_text
+        - out.write
+        - json.dumps
+        - bool
+        - sum
+        - record['code'].encode
+        - out_path.stat
+        - round
+        - argparse.ArgumentParser
+        - parser.add_argument
+        - ''' ''.join(value).strip'
+        - ''' ''.join'
+        - vars(parser.parse_args(argv[1:])).items
+        - vars
+        - parser.parse_args
+        - Path(questions_pathname).read_text
+        - question.get
+        - str(question['text']).split
+        - logging.info
+        - logging.getLogger().setLevel
+        - logging.getLogger
+        - root.is_dir
+        - logging.error
+        - sys.exit
+        - root.iterdir
+        - d.is_dir
+        - name.strip
+        - params['libs'].split
+        - ''', ''.join'
+        - output_dir.mkdir
+        - int
+        - os.cpu_count
+        - min
+        - results.append
+        - ProcessPoolExecutor
+        - pool.submit
+        - as_completed
+        - future.result
+        - results.sort
+        - s.get
+        - root.resolve
+        - datetime.now(timezone.utc).isoformat
+        - datetime.now
+        - (output_dir / 'manifest.json').write_text
+        edges:
+        -   source: as_list
+            target: isinstance
+            target_inputs:
+            - value
+            - (list, tuple)
+            - str
+            - parsed
+        -   source: as_list
+            target: list
+            target_inputs:
+            - value
+            - parsed
+        -   source: as_list
+            target: value.strip
+            target_inputs: []
+        -   source: as_list
+            target: text.startswith
+            target_inputs:
+            - '''['''
+        -   source: as_list
+            target: text.endswith
+            target_inputs:
+            - ''']'''
+        -   source: as_list
+            target: ast.literal_eval
+            target_inputs:
+            - text
+        -   source: as_dict
+            target: isinstance
+            target_inputs:
+            - value
+            - dict
+            - str
+            - parsed
+        -   source: as_dict
+            target: value.strip().startswith
+            target_inputs:
+            - '''{'''
+        -   source: as_dict
+            target: value.strip
+            target_inputs: []
+        -   source: as_dict
+            target: ast.literal_eval
+            target_inputs:
+            - value.strip()
+        -   source: as_text
+            target: isinstance
+            target_inputs:
+            - value
+            - str
+        -   source: as_text
+            target: str
+            target_inputs:
+            - value
+        -   source: member_record
+            target: info.get
+            target_inputs:
+            - f'{prefix}_{field}'
+        -   source: member_record
+            target: as_dict
+            target_inputs:
+            - value
+            target_returns:
+            - parsed
+            - value
+            - '{}'
+        -   source: member_record
+            target: as_text
+            target_inputs:
+            - value
+            target_returns:
+            - value if isinstance(value, str) else '' if value is None else str(value)
+        -   source: member_record
+            target: as_list
+            target_inputs:
+            - value
+            target_returns:
+            - '[]'
+            - '[text] if text else []'
+            - '[value]'
+            - list(parsed)
+            - list(value)
+        -   source: class_record
+            target: member_record
+            target_inputs:
+            - name
+            - '''class'''
+            - info
+            - key[len('class_method_'):]
+            - '''method'''
+            - method_info
+            target_returns:
+            - record
+        -   source: class_record
+            target: record.pop
+            target_inputs:
+            - field
+            - None
+        -   source: class_record
+            target: as_list
+            target_inputs:
+            - info.get('class_inheritance')
+            - info.get('class_attributes')
+            target_returns:
+            - '[]'
+            - '[text] if text else []'
+            - '[value]'
+            - list(parsed)
+            - list(value)
+        -   source: class_record
+            target: info.get
+            target_inputs:
+            - '''class_inheritance'''
+            - '''class_attributes'''
+        -   source: class_record
+            target: len
+            target_inputs:
+            - '''class_method_'''
+        -   source: class_record
+            target: info.items
+            target_inputs: []
+        -   source: class_record
+            target: key.startswith
+            target_inputs:
+            - '''class_method_'''
+        -   source: class_record
+            target: isinstance
+            target_inputs:
+            - method_info
+            - dict
+        -   source: load_details
+            target: path.read_bytes
+            target_inputs: []
+        -   source: load_details
+            target: raw.decode
+            target_inputs:
+            - '''utf-8'''
+            - '''cp1252'''
+        -   source: load_details
+            target: yaml.load
+            target_inputs:
+            - text
+        -   source: load_details
+            target: isinstance
+            target_inputs:
+            - details
+            - dict
+        -   source: load_details
+            target: ValueError
+            target_inputs:
+            - '''no file_info mapping'''
+        -   source: read_instruct
+            target: instruct_path.is_file
+            target_inputs: []
+        -   source: read_instruct
+            target: json.loads
+            target_inputs:
+            - instruct_path.read_text(encoding='utf-8')
+        -   source: read_instruct
+            target: instruct_path.read_text
+            target_inputs: []
+        -   source: read_instruct
+            target: isinstance
+            target_inputs:
+            - rows
+            - list
+            - row
+            - dict
+        -   source: find_doc
+            target: file_info.get
+            target_inputs:
+            - '''purpose'''
+        -   source: find_doc
+            target: isinstance
+            target_inputs:
+            - doc
+            - str
+        -   source: find_doc
+            target: doc.strip
+            target_inputs: []
+        -   source: find_doc
+            target: as_text(row.get('instruction')).startswith
+            target_inputs:
+            - purpose_prefix
+        -   source: find_doc
+            target: as_text
+            target_inputs:
+            - row.get('instruction')
+            - row.get('output')
+            target_returns:
+            - value if isinstance(value, str) else '' if value is None else str(value)
+        -   source: find_doc
+            target: row.get
+            target_inputs:
+            - '''instruction'''
+            - '''output'''
+        -   source: find_doc
+            target: as_text(row.get('output')).strip
+            target_inputs: []
+        -   source: strip_fence
+            target: text.startswith
+            target_inputs:
+            - '''```'''
+        -   source: strip_fence
+            target: text.find
+            target_inputs:
+            - '''\n'''
+        -   source: strip_fence
+            target: text.endswith
+            target_inputs:
+            - '''\n```'''
+            - '''```'''
+        -   source: strip_fence
+            target: len
+            target_inputs:
+            - '''\n```'''
+            - '''```'''
+        -   source: _analyzer
+            target: sys.path.insert
+            target_inputs:
+            - '0'
+            - str(Path(__file__).resolve().parent)
+        -   source: _analyzer
+            target: str
+            target_inputs:
+            - Path(__file__).resolve().parent
+        -   source: _analyzer
+            target: Path(__file__).resolve
+            target_inputs: []
+        -   source: _analyzer
+            target: Path
+            target_inputs:
+            - __file__
+        -   source: reanalyze
+            target: _analyzer
+            target_inputs: []
+            target_returns:
+            - _ANALYZER or None
+        -   source: reanalyze
+            target: ast.parse
+            target_inputs:
+            - code
+        -   source: reanalyze
+            target: module.CodeVisitor
+            target_inputs:
+            - code
+            - tree
+        -   source: reanalyze
+            target: visitor.analyze
+            target_inputs: []
+        -   source: reanalyze
+            target: module.code_graph
+            target_inputs:
+            - visitor.file_info['file_summary']
+            - module.CallResolver(visitor.functions, visitor.classes)
+        -   source: reanalyze
+            target: module.CallResolver
+            target_inputs:
+            - visitor.functions
+            - visitor.classes
+        -   source: recover_from_instruct
+            target: max
+            target_inputs:
+            - (as_text(row.get('input')) for row in rows)
+        -   source: recover_from_instruct
+            target: as_text
+            target_inputs:
+            - row.get('input')
+            target_returns:
+            - value if isinstance(value, str) else '' if value is None else str(value)
+        -   source: recover_from_instruct
+            target: row.get
+            target_inputs:
+            - '''input'''
+        -   source: recover_from_instruct
+            target: strip_fence
+            target_inputs:
+            - longest
+            target_returns:
+            - text
+        -   source: recover_from_instruct
+            target: code.strip
+            target_inputs: []
+        -   source: recover_from_instruct
+            target: reanalyze
+            target_inputs:
+            - code
+            target_returns:
+            - None
+            - '{''file_info'': {''file_dependencies'': visitor.file_info[''file_dependencies''], ''file_constants'': visitor.file_info[''file_constants''], ''entire_code_graph'': graph}, ''functions'': visitor.functions, ''classes'': visitor.classes}'
+        -   source: recover_from_instruct
+            target: find_doc
+            target_inputs:
+            - '{}'
+            - rows
+            - purpose_prefix
+            target_returns:
+            - ''''''
+            - as_text(row.get('output')).strip()
+            - doc.strip()
+        -   source: build_record
+            target: details.get
+            target_inputs:
+            - '''file_info'''
+            - '''functions'''
+            - '''classes'''
+        -   source: build_record
+            target: as_text
+            target_inputs:
+            - file_info.get('file_code')
+            target_returns:
+            - value if isinstance(value, str) else '' if value is None else str(value)
+        -   source: build_record
+            target: file_info.get
+            target_inputs:
+            - '''file_code'''
+            - '''entire_code_graph'''
+            - '''file_dependencies'''
+            - '''file_constants'''
+        -   source: build_record
+            target: hashlib.sha1(code.encode('utf-8')).hexdigest
+            target_inputs: []
+        -   source: build_record
+            target: hashlib.sha1
+            target_inputs:
+            - code.encode('utf-8')
+        -   source: build_record
+            target: code.encode
+            target_inputs:
+            - '''utf-8'''
+        -   source: build_record
+            target: as_list
+            target_inputs:
+            - file_info.get('file_dependencies')
+            - file_info.get('file_constants')
+            target_returns:
+            - '[]'
+            - '[text] if text else []'
+            - '[value]'
+            - list(parsed)
+            - list(value)
+        -   source: build_record
+            target: member_record
+            target_inputs:
+            - name
+            - '''function'''
+            - info
+            target_returns:
+            - record
+        -   source: build_record
+            target: (details.get('functions') or {}).items
+            target_inputs: []
+        -   source: build_record
+            target: isinstance
+            target_inputs:
+            - info
+            - dict
+        -   source: build_record
+            target: class_record
+            target_inputs:
+            - name
+            - info
+            target_returns:
+            - record
+        -   source: build_record
+            target: (details.get('classes') or {}).items
+            target_inputs: []
+        -   source: build_record
+            target: list
+            target_inputs:
+            - graph.get('nodes') or []
+            - graph.get('edges') or []
+        -   source: build_record
+            target: graph.get
+            target_inputs:
+            - '''nodes'''
+            - '''edges'''
+        -   source: consolidate_library
+            target: time.time
+            target_inputs: []
+        -   source: consolidate_library
+            target: Path
+            target_inputs:
+            - root
+            - output_dir
+        -   source: consolidate_library
+            target: stats.update
+            target_inputs:
+            - '{key: 0 for key in COUNTERS}'
+        -   source: consolidate_library
+            target: sorted
+            target_inputs:
+            - lib_dir.rglob('*.details.yaml')
+        -   source: consolidate_library
+            target: lib_dir.rglob
+            target_inputs:
+            - '''*.details.yaml'''
+        -   source: consolidate_library
+            target: len
+            target_inputs:
+            - details_files
+            - '''.details.yaml'''
+            - record['functions']
+            - record['classes']
+            - c['methods']
+            - record['code'].encode('utf-8')
+            - doc
+        -   source: consolidate_library
+            target: gzip.open
+            target_inputs:
+            - out_path
+            - '''wt'''
+        -   source: consolidate_library
+            target: (details_path.parent / source_name).relative_to(lib_dir).as_posix
+            target_inputs: []
+        -   source: consolidate_library
+            target: (details_path.parent / source_name).relative_to
+            target_inputs:
+            - lib_dir
+        -   source: consolidate_library
+            target: details_path.with_name
+            target_inputs:
+            - f'{source_name}.instruct.json'
+            - f'{source_name}.summary.puml'
+        -   source: consolidate_library
+            target: load_details
+            target_inputs:
+            - details_path
+            target_returns:
+            - details
+        -   source: consolidate_library
+            target: read_instruct
+            target_inputs:
+            - instruct_path
+            target_returns:
+            - '[]'
+            - '[row for row in rows if isinstance(row, dict)]'
+        -   source: consolidate_library
+            target: recover_from_instruct
+            target_inputs:
+            - rows
+            - purpose_prefix
+            target_returns:
+            - (None, '')
+            - (details, source)
+        -   source: consolidate_library
+            target: stats['failures'].append
+            target_inputs:
+            - '{''path'': rel_path, ''error'': str(e).splitlines()[0][:200]}'
+        -   source: consolidate_library
+            target: str(e).splitlines
+            target_inputs: []
+        -   source: consolidate_library
+            target: str
+            target_inputs:
+            - e
+            - file_info.get('purpose') or ''
+        -   source: consolidate_library
+            target: details.get
+            target_inputs:
+            - '''file_info'''
+        -   source: consolidate_library
+            target: str(file_info.get('purpose') or '').strip
+            target_inputs: []
+        -   source: consolidate_library
+            target: file_info.get
+            target_inputs:
+            - '''purpose'''
+        -   source: consolidate_library
+            target: find_doc
+            target_inputs:
+            - file_info
+            - rows
+            - purpose_prefix
+            target_returns:
+            - ''''''
+            - as_text(row.get('output')).strip()
+            - doc.strip()
+        -   source: consolidate_library
+            target: build_record
+            target_inputs:
+            - library
+            - rel_path
+            - details
+            - doc
+            - source
+            target_returns:
+            - '{''library'': library, ''path'': rel_path, ''sha1'': hashlib.sha1(code.encode(''utf-8'')).hexdigest(), ''source'': source, ''code'': code, ''doc'': doc, ''dependencies'': as_list(file_info.get(''file_dependencies'')), ''constants'': as_list(file_info.get(''file_constants'')), ''functions'': [member_record(name, ''function'', info) for name, info in (details.get(''functions'') or {}).items() if isinstance(info, dict)], ''classes'': [class_record(name, info) for name, info in (details.get(''classes'') or {}).items() if isinstance(info, dict)], ''call_graph'': {''nodes'': list(graph.get(''nodes'') or []), ''edges'': list(graph.get(''edges'') or [])}}'
+        -   source: consolidate_library
+            target: summary_puml.is_file
+            target_inputs: []
+        -   source: consolidate_library
+            target: summary_puml.read_text
+            target_inputs: []
+        -   source: consolidate_library
+            target: out.write
+            target_inputs:
+            - json.dumps(record, ensure_ascii=False) + '\n'
+        -   source: consolidate_library
+            target: json.dumps
+            target_inputs:
+            - record
+        -   source: consolidate_library
+            target: bool
+            target_inputs:
+            - doc
+        -   source: consolidate_library
+            target: sum
+            target_inputs:
+            - (len(c['methods']) for c in record['classes'])
+        -   source: consolidate_library
+            target: record['code'].encode
+            target_inputs:
+            - '''utf-8'''
+        -   source: consolidate_library
+            target: out_path.stat
+            target_inputs: []
+        -   source: consolidate_library
+            target: round
+            target_inputs:
+            - time.time() - started
+            - '1'
+        -   source: parse_args
+            target: argparse.ArgumentParser
+            target_inputs: []
+        -   source: parse_args
+            target: isinstance
+            target_inputs:
+            - default
+            - bool
+            - value
+            - list
+        -   source: parse_args
+            target: parser.add_argument
+            target_inputs:
+            - f'--{name}'
+        -   source: parse_args
+            target: ''' ''.join(value).strip'
+            target_inputs:
+            - '''"'''
+        -   source: parse_args
+            target: ''' ''.join'
+            target_inputs:
+            - value
+        -   source: parse_args
+            target: vars(parser.parse_args(argv[1:])).items
+            target_inputs: []
+        -   source: parse_args
+            target: vars
+            target_inputs:
+            - parser.parse_args(argv[1:])
+        -   source: parse_args
+            target: parser.parse_args
+            target_inputs:
+            - argv[1:]
+        -   source: purpose_prefix_from
+            target: json.loads
+            target_inputs:
+            - Path(questions_pathname).read_text(encoding='utf-8')
+        -   source: purpose_prefix_from
+            target: Path(questions_pathname).read_text
+            target_inputs: []
+        -   source: purpose_prefix_from
+            target: Path
+            target_inputs:
+            - questions_pathname
+        -   source: purpose_prefix_from
+            target: question.get
+            target_inputs:
+            - '''id'''
+        -   source: purpose_prefix_from
+            target: str(question['text']).split
+            target_inputs:
+            - '''{filename}'''
+        -   source: purpose_prefix_from
+            target: str
+            target_inputs:
+            - question['text']
+        -   source: _log_library
+            target: logging.info
+            target_inputs:
+            - 'f"{stats[''library'']}: {stats[''records'']}/{stats[''files'']} files, {stats[''with_doc'']} with doc, {stats[''functions''] + stats[''methods'']} functions+methods, {stats[''classes'']} classes, {stats[''output_bytes''] / 1000000.0:.1f} MB, {stats[''seconds'']}s" + (f'', {recovered} recovered from instruct'' if recovered else '''') + (f", {len(stats[''failures''])} FAILED" if stats[''failures''] else '''')'
+        -   source: _log_library
+            target: len
+            target_inputs:
+            - stats['failures']
+        -   source: main
+            target: parse_args
+            target_inputs:
+            - sys.argv
+            target_returns:
+            - '{name: '' ''.join(value).strip(''"'') if isinstance(value, list) else value for name, value in vars(parser.parse_args(argv[1:])).items()}'
+        -   source: main
+            target: logging.getLogger().setLevel
+            target_inputs:
+            - logging.WARNING
+        -   source: main
+            target: logging.getLogger
+            target_inputs: []
+        -   source: main
+            target: Path
+            target_inputs:
+            - params['root']
+            - params['output_dir']
+        -   source: main
+            target: root.is_dir
+            target_inputs: []
+        -   source: main
+            target: logging.error
+            target_inputs:
+            - 'f''Not a directory: {root}'''
+            - 'f"Not under {root}: {'', ''.join(missing)}"'
+            - f'No library directories under {root}'
+            - 'f"{stats[''library'']}: FAILED - {e}"'
+        -   source: main
+            target: sys.exit
+            target_inputs:
+            - '1'
+        -   source: main
+            target: sorted
+            target_inputs:
+            - (d.name for d in root.iterdir() if d.is_dir())
+        -   source: main
+            target: root.iterdir
+            target_inputs: []
+        -   source: main
+            target: d.is_dir
+            target_inputs: []
+        -   source: main
+            target: name.strip
+            target_inputs: []
+        -   source: main
+            target: params['libs'].split
+            target_inputs:
+            - ''','''
+        -   source: main
+            target: ''', ''.join'
+            target_inputs:
+            - missing
+        -   source: main
+            target: output_dir.mkdir
+            target_inputs: []
+        -   source: main
+            target: purpose_prefix_from
+            target_inputs:
+            - params['questions_pathname']
+            target_returns:
+            - DEFAULT_PURPOSE_PREFIX
+            - str(question['text']).split('{filename}')[0]
+        -   source: main
+            target: int
+            target_inputs:
+            - params['workers'] or os.cpu_count() or 1
+        -   source: main
+            target: os.cpu_count
+            target_inputs: []
+        -   source: main
+            target: max
+            target_inputs:
+            - '1'
+            - min(requested, len(libraries))
+        -   source: main
+            target: min
+            target_inputs:
+            - requested
+            - len(libraries)
+        -   source: main
+            target: len
+            target_inputs:
+            - libraries
+            - s.get('failures', [])
+            - results
+        -   source: main
+            target: logging.info
+            target_inputs:
+            - f'Consolidating {len(libraries)} libraries from {root} into {output_dir} ({workers} workers, {loader})'
+            - 'f"Done: {totals[''records'']:,} records from {totals[''files'']:,} files in {len(results)} libraries, {totals[''with_doc'']:,} with documentation, {recovered:,} recovered from instruct, {totals[''failures'']} failures, {totals[''output_bytes''] / 1000000000.0:.2f} GB written in {totals[''seconds'']}s. Manifest: {output_dir / ''manifest.json''}"'
+        -   source: main
+            target: time.time
+            target_inputs: []
+        -   source: main
+            target: results.append
+            target_inputs:
+            - consolidate_library(str(root), library, str(output_dir), purpose_prefix)
+            - stats
+        -   source: main
+            target: consolidate_library
+            target_inputs:
+            - str(root)
+            - library
+            - str(output_dir)
+            - purpose_prefix
+            target_returns:
+            - stats
+        -   source: main
+            target: str
+            target_inputs:
+            - root
+            - output_dir
+            - e
+            - root.resolve()
+        -   source: main
+            target: _log_library
+            target_inputs:
+            - results[-1]
+            - stats
+            target_returns:
+            - None
+        -   source: main
+            target: ProcessPoolExecutor
+            target_inputs: []
+        -   source: main
+            target: pool.submit
+            target_inputs:
+            - consolidate_library
+            - str(root)
+            - library
+            - str(output_dir)
+            - purpose_prefix
+        -   source: main
+            target: as_completed
+            target_inputs:
+            - futures
+        -   source: main
+            target: future.result
+            target_inputs: []
+        -   source: main
+            target: results.sort
+            target_inputs: []
+        -   source: main
+            target: sum
+            target_inputs:
+            - (s.get(key, 0) for s in results)
+            - (len(s.get('failures', [])) for s in results)
+        -   source: main
+            target: s.get
+            target_inputs:
+            - key
+            - '0'
+            - '''failures'''
+            - '[]'
+        -   source: main
+            target: round
+            target_inputs:
+            - time.time() - started
+            - '1'
+        -   source: main
+            target: root.resolve
+            target_inputs: []
+        -   source: main
+            target: datetime.now(timezone.utc).isoformat
+            target_inputs: []
+        -   source: main
+            target: datetime.now
+            target_inputs:
+            - timezone.utc
+        -   source: main
+            target: (output_dir / 'manifest.json').write_text
+            target_inputs:
+            - json.dumps(manifest, indent=2, ensure_ascii=False)
+        -   source: main
+            target: json.dumps
+            target_inputs:
+            - manifest
+    code_qa_response: "py2dataset/consolidate_outputs.py:\n  Code Documentation:\n  - '\n    The Python file ''py2dataset/consolidate_outputs.py'' is a script designed to consolidate output files generated by the ''py2dataset'' tool into a single JSONL (JSON Line) file per library. It processes a directory containing multiple libraries and generates compressed JSONL files along with a manifest JSON file containing statistics about the consolidation process. The script handles various tasks such as loading and recovering data from ''.details.yaml'' and ''.instruct.json'' files, parsing documentation strings, running analysis on Python source code files using py2dataset''s own AST analysis (if available), and writing output files in parallel using multiple threads. Here are detailed explanations for each function/class method mentioned in the code:\n    1. `as_list(value)`:\n    - Inputs: A value\n    - Calls: isinstance, list, value.strip, text.startswith, text.endswith, ast.literal_eval\n    - Variables: parsed, text, value\n    - Returns: ''[]'' if value is None or a string list parsed from its representation, else [text] if a list couldn''t be parsed or [value] if it''s a simple list\n    2. `as_dict(value)`:\n    - Inputs: value\n    - Calls: isinstance, value.strip, json.loads\n    - Variables: parsed, value\n    - Returns: value if a dictionary, else {}\n    3. `find_doc(file_info, rows, purpose_prefix)`:\n    - Inputs: file_info, rows, purpose_prefix\n    - Calls: file_info.get, isinstance, doc.strip, as_text(row.get(''instruction'')).startswith, as_text(row.get(''output'')).strip\n    - Variables: doc, file_info, purpose_prefix, row, rows\n    - Returns: doc.strip() if present in file_info, else as_text(row.get(''output'')).strip() when matching the purpose prefix or ''''\n    4. `strip_fence(text)`:\n    - Inputs: text\n    - Calls: text.startswith, text.find, text.endswith\n    - Variables: newline\n    - Returns: text with removed outer ```python``` fence characters\n    5. `reanalyze(code)`:\n    - Inputs: code\n    - Calls: _analyzer(), ast.parse, module.CodeVisitor, visitor.analyze, module.CallResolver, graph = module.code_graph, module.CodeVisitor(code, tree)\n    - Variables: code, graph, module, tree, visitor\n    - Returns: Details dictionary if successful analysis else None\n    6. `recover_from_instruct(rows, purpose_prefix)`:\n    - Inputs: rows, purpose_prefix\n    - Calls: max, str(e).splitlines()[0][200], details_path, load_details, read_instruct, find_doc\n    - Variables: details, details_path, doc, source_name\n    - Returns: (None with failed recovery details dictionary, source if successful recovery details dictionary)\n    7. `build_record(library, rel_path, details, doc, source)`:\n    - Inputs: library, rel_path, details, doc, source\n    - Calls: details.get, file_info.get, hashlib.sha1(code.encode(''utf-8'')).hexdigest(), hashlib.sha1, as_list, member_record, class_record, graph.get, summary_puml.is_file, summary_puml.read_text, json.dumps, bool, sum, record[''code''].encode, out_path.stat, round\n    - Variables: details, details_path, doc, file_info, graph, library, rel_path, source, summary_puml\n    - Returns: JSON object representing a single record for a library file\n    8. `consolidate_library(root, library, output_dir, purpose_prefix)`:\n    - Inputs: root directory path, library name, output directory path, purpose prefix string\n    - Calls: sorted, load_details, read_instruct, recover_from_instruct, build_record, logging.info, Path(__file__).resolve(), datetime.now(timezone.utc).isoformat(), Path(), json.dumps, int, os.cpu_count(), min, len, logging.error, sys.exit, str(file_info.get(''purpose'') or '''', str(question[''text'']).split(''{filename}'')[0], consolidate_library\n    - Variables: details_files, instruct_path, details, doc, file_info, rows, source_name, started, stats, libs, wanted, libraries, future, futures, manifest, totals\n    - Returns: Consolidated library statistics dictionary\n    9. `parse_args(argv)`:\n    - Inputs: Command line arguments list\n    - Calls: argparse.ArgumentParser, isinstance, parser.add_argument, '' ''.join(value).strip, vars(parser.parse_args(argv[1:])).items, vars\n    - Variables: argv, default, help_text, name, parser\n    - Returns: Parsed arguments as a dictionary with specified keys having joined values if multi-word\n    10. `purpose_prefix_from(questions_pathname)`:\n    - Inputs: questions JSON file path\n    - Calls: json.loads, Path(questions_pathname).read_text, Path, question.get, str(question[''text'']).split, str\n    - Variables: question, questions, questions_pathname\n    - Returns: str(question[''text''] split up to ''{filename}'' or DEFAULT_PURPOSE_PREFIX\n    11. `_log_library(stats)`:\n    - Inputs: stats dictionary\n    - Calls: logging.info, len\n    - Variables: recovered, stats\n    - Returns: None if errors occurred, else logs library statistics\n    12. `_analyzer()`:\n    - Calls: sys.path.insert, str(Path(__file__).resolve(), Path\n    - Variables: _ANALYZER\n    - Returns: py2dataset''s AST analysis module if available else None\n    13. `main()`:\n    - Inputs: None\n    - Calls: parse_args, logging.getLogger().setLevel, logging.error, sys.exit, sorted, root.is_dir, d.is_dir, name.strip, params[''libs''].split, '', ''.join, output_dir.mkdir, purpose_prefix_from, int, os.cpu_count, max, min, len, logging.info, time.time, results.append, consolidate_library, str, _log_library, ProcessPoolExecutor, pool.submit, as_completed, future.result, results.sort, sum, s.get, round, root.resolve, datetime.now(timezone.utc).isoformat, datetime.now, (output_dir / ''manifest.json'').write_text, json.dumps\n    - Variables: future, futures, libraries, loader, manifest, missing, output_dir, params, pool, purpose_prefix, recovered, requested, results, root, started, stats, totals, wanted, workers\n    - Returns: None (as it''s a script entry point)\n    The script takes a root directory containing libraries produced by ''py2dataset'', an output directory path, an optional questions file path for documentation row recognition, and optional library names to process. It consolidates data from ''.details.yaml'' files into ''.jsonl.gz'' files while logging progress and errors. The main function parses command line arguments, sets up logging levels, checks library existence, manages parallel processing with multiple threads if specified, and generates a manifest JSON file containing overall statistics. Inputs for each function vary depending on their tasks - from loading YAML files to building JSON records for each library file. Returns range from single values to consolidated library statistics or error messages.'\n  Dependencies:\n    Value:\n    - argparse, ast, concurrent.futures, datetime, gzip, hashlib, json, logging, os, pathlib, py2dataset, sys, time, typing, yaml\n    Purpose: 'The term ''Dependencies'' mentioned in the given context refers to a list holding various Python libraries or modules required for the proper functioning of the ''consolidate_outputs.py'' script. These dependencies ensure smooth execution of different tasks within the codebase. They facilitate diverse operations such as loading and parsing YAML files efficiently (using ''libyaml'' loader from yaml package), performing analysis on Python source code using ''py2dataset'', managing parallel processing through ''concurrent.futures'', generating compressed JSONL files with ''gzip'', securely hashing strings with ''hashlib'', handling JSON data manipulation using ''json'', logging messages with ''logging'', operating file paths using ''pathlib'', utilizing custom analysis from ''py2dataset'', processing command line arguments with ''argparse'', managing time with ''time'', defining types using ''typing'', and basic data structuring with ''yaml''.\n      Each of these dependencies plays a crucial role in accomplishing different functionalities within the codebase. For instance, ''argparse'' helps in parsing command line arguments passed by the user for configuring the script''s behavior, ''yaml'' enables faster loading of YAML files in certain scenarios (''libyaml''), ''concurrent.futures'' allows parallel processing of libraries using multiple threads for improved efficiency, ''gzip'' compresses the output JSONL files for compact storage, ''hashlib'' generates SHA1 hashes for identifying unique library files, ''logging'' module records progress and errors during execution, ''pathlib'' simplifies file path manipulation, ''py2dataset'' provides custom analysis for Python source code files if available, ''json'' handles JSON data manipulation, ''time'' module tracks script execution time, ''typing'' helps in defining variable types for better code clarity, and finally ''yaml'' is used for loading details from ''.details.yaml''.\n      In summary, these dependencies are essential integrants of the codebase that contribute to its overall functionality by performing specific tasks required to consolidate output files generated by ''py2dataset'' into a single JSONL file per library while maintaining documentation and generating a manifest JSON file containing statistics about the consolidation process. They ensure seamless interaction between different operations and enhance the script''s performance and usability.'\n  Functions:\n    Value:\n    - as_list, as_dict, as_text, member_record, class_record, load_details, read_instruct, find_doc, strip_fence, _analyzer, reanalyze, recover_from_instruct, build_record, consolidate_library, parse_args, purpose_prefix_from, _log_library, main\n    Purpose: 'In the given Python code context of ''py2dataset/consolidate_outputs.py'', several crucial functions play significant roles to achieve the consolidation of output files generated by the ''py2dataset'' tool into single JSONL files per library. These functions contribute to various tasks such as data normalization, loading and recovery of information from different file formats, performing analysis on Python source code files using py2dataset''s AST analysis (if available), and generating output files in parallel using multiple threads. Let''s elaborate on each mentioned function:\n      1. `as_list(value)`: This function takes a value as input and returns it as a list after parsing its representation strings if it was stored in older outputs. If value is None or a string list, it remains unchanged. Otherwise, it converts it into a list by splitting it with commas or colon separators.\n      2. `as_dict(value)`: This function converts an input value into a dictionary if it is already a dictionary. Otherwise, it returns an empty dictionary.\n      3. `find_doc(file_info, rows, purpose_prefix)`: It retrieves the documentation string associated with a file by searching for it either in the ''file_info'' dictionary or matching rows from ''.instruct.json'' file based on the given purpose prefix string.\n      4. `strip_fence(text)`: This function removes outer ```python``` fence characters from a given text string.\n      5. `reanalyze(code)`: It attempts to rederive functions, classes, and call graph from source code using py2dataset''s own AST analysis if available. If successful, it returns a dictionary containing details about the analyzed file else returns None.\n      6. `recover_from_instruct(rows, purpose_prefix)`: This function recovers details from ''.instruct.json'' rows when ''.details.yaml'' fails to load or contains errors. It tries to find documentation and returns a tuple containing either None for failed recovery or details dictionary and source information if successful recovery occurs.\n      7. `build_record(library, rel_path, details, doc, source)`: This function constructs a JSON object representing a single record for a library file using the given inputs. It includes library name, relative path, SHA1 hash, source information, code, documentation string, dependencies, constants, functions, classes, call graph, and summary_puml if available.\n      8. `consolidate_library(root, library, output_dir, purpose_prefix)`: It consolidates output files for a specific library from the given root directory into ''.jsonl.gz'' format in the specified output directory. It logs library statistics after processing each library file.\n      9. `parse_args(argv)`: This function parses command line arguments provided by users. It handles arguments like library paths, output directory path, questions file path, optional library names to process, number of workers, and logging settings.\n      10. `purpose_prefix_from(questions_pathname)`: This function extracts the purpose prefix string from a given questions JSON file used for documentation row recognition. If the file doesn''t exist or can''t be parsed correctly, it returns the default purpose prefix string.\n      11. `_log_library(stats)`: It logs library statistics after processing a library file. If errors occurred during processing, it only logs errors related to that library.\n      12. `_analyzer()`: This function checks if py2dataset''s AST analysis module is available and returns it if present, else returns False.\n      13. `main()`: The main function parses command line arguments, sets up logging levels, checks library existence, manages parallel processing using multiple threads if specified, generates a manifest JSON file containing overall statistics, and consolidates data into ''.jsonl.gz'' files.\n      These functions work together to achieve the primary goal of consolidating output files generated by ''py2dataset'' into a single JSONL file per library while providing detailed logging and error handling.'\n  as_list:\n    Inputs:\n    - value\n    Calls:\n    - isinstance, list, value.strip, text.startswith, text.endswith, ast.literal_eval\n    Variables:\n    - parsed, text, value\n    Returns:\n    - '[], list(value), list(parsed), [text] if text else [], [value]'\n    Purpose: 'The `as_list` function in the given context is defined within the ''py2dataset/consolidate_outputs.py'' Python script as a utility method to handle data normalization during the processing of output files generated by the ''py2dataset'' tool. Its primary purpose is to convert input values into a list format while also parsing string representations of lists stored in older output versions. It ensures flexibility in handling different data types and formats encountered across various files.\n      When `as_list` receives an input ''value'', it goes through several steps to return the desired output depending on the nature of ''value'':\n      1. If ''value'' is None or a string list already, it remains unchanged.\n      2. If ''value'' is None or an empty string, it returns an empty list [].\n      3. If ''value'' is a single string containing list elements separated by commas or spaces enclosed within square brackets after removing any leading and trailing characters, it uses `ast.literal_eval` to convert it into a Python list. However, if `ast.literal_eval` raises exceptions like `ValueError` or `SyntaxError`, it assumes the string represents a single element list and returns [value].\n      This function plays a crucial role in consolidating data from different sources with varying formats into a consistent structure for further processing in the script. It helps maintain uniformity while dealing with legacy outputs where lists were stored as string representations instead of actual Python lists.'\n  as_dict:\n    Inputs:\n    - value\n    Calls:\n    - isinstance, value.strip().startswith, value.strip, ast.literal_eval\n    Variables:\n    - parsed, value\n    Returns:\n    - value, parsed, {}\n    Purpose: The `as_dict` function in the given context primarily focuses on converting input data into a dictionary format if it already exists as a dictionary object. It ensures consistency in data handling across various input types encountered during the script execution. This function is utilized when processing '.details.yaml' files generated by the 'py2dataset' tool. If the given value is already a dictionary, it remains unchanged. However, if it's not a dictionary, it tries to parse the string representation of a list stored within it by using `ast.literal_eval()`. This method helps maintain compatibility with older outputs where fields were stored as string representations of lists. Overall, `as_dict` simplifies data handling by normalizing input data structures into a consistent format required for further processing within the codebase. Its significance lies in ensuring smooth data manipulation across different versions of output files generated by 'py2dataset'.\n  as_text:\n    Inputs:\n    - value\n    Calls:\n    - isinstance, str\n    Variables:\n    - value\n    Returns:\n    - value if isinstance(value, str) else '' if value is None else str(value)\n    Purpose: 'The `as_text` function in the given context is a helper utility within multiple methods to handle string conversion tasks related to extracting or formatting textual data from various sources like dictionaries or JSON rows. Its primary purpose is to ensure consistency in string representation across different data formats. It deals with converting values into strings irrespective of their initial data type. In the codebase, it is used to retrieve textual contents from keys within dictionaries or JSON objects while handling potential None values as empty strings.\n      In specific instances like `find_doc(file_info, rows, purpose_prefix)`, `recover_from_instruct(rows, purpose_prefix)`, and `build_record(library, rel_path, details, doc, source)`, `as_text` is called to extract required strings from dictionaries or JSON rows. For example, in `find_doc`, it fetches documentation strings either from the ''file_info'' dictionary or matching rows from the ''.instruct.json'' file based on the given purpose prefix. In `recover_from_instruct`, it strips leading and trailing ```python``` fence characters from the longest input string found in instruct rows to retrieve the actual code content. Lastly, in `build_record`, it ensures docstring consistency by converting relevant values into strings. Overall, `as_text` simplifies string handling across diverse data formats within the codebase.'\n  member_record:\n    Inputs:\n    - name, prefix, info\n    Calls:\n    - info.get, as_dict, as_text, as_list\n    Variables:\n    - field, info, name, prefix, record, value\n    Returns:\n    - record\n    Purpose: 'The `member_record` function in the given context primarily focuses on normalizing data related to functions or methods within a Python source code file extracted from the details YAML output generated by the py2dataset tool. It takes three inputs - ''name'', ''prefix'', and ''info'' which represents the name of the function or method, a string prefix related to the field type (either ''function'' or ''class''), and a dictionary containing details about the function/method respectively from the YAML file. Its purpose is to convert this information into a consistent format suitable for being included in the consolidated JSON object generated during the consolidation process.\n      Within `member_record`, it creates a dictionary ''record'' representing a single function or method with necessary fields extracted from ''info''. It iterates over the specified fields (''name'', ''inputs'', ''defaults'', ''returns'', ''calls'', ''call_inputs'', ''variables'', ''decorators'', ''docstring'', ''code'') and assigns their respective values to the ''record'' dictionary after applying required transformations. For fields like ''inputs'', ''defaults'', ''returns'', ''call_inputs'', and ''variables'', it calls ''as_list'' function to parse repr strings stored in older outputs into lists if needed. For fields like ''docstring'' and ''code'', it uses ''as_text'' to convert them into strings. Finally, it returns the constructed ''record'' dictionary containing normalized data for a function or method. This function plays a crucial role in structuring the output JSON object with uniform schema for each function or method present in the source code file.'\n  class_record:\n    Inputs:\n    - name, info\n    Calls:\n    - member_record, record.pop, as_list, info.get, len, info.items, key.startswith, isinstance\n    Variables:\n    - field, info, name, record\n    Returns:\n    - record\n    Purpose: 'The `class_record` function in the given context primarily focuses on handling class-level details extraction from the consolidated data during the consolidation process. Its main purpose is to create a structured representation of class information from the parsed data within a Python library file. It operates within the scope of processing each library file after loading the necessary details from ''.details.yaml'' or recovering them from ''.instruct.json'' if needed.\n      Within `class_record`, it iterates over class names and attributes within the class dictionary present in the input data (''details'' or recovered data after reanalysis) and generates a dictionary record for each class instance. This record contains essential information such as name, bases, attributes, variables, decorators, annotations, docstring, code, and methods list. The methods list contains function records extracted from each class method. This function plays a crucial role in structuring class data to maintain consistency across the entire library file consolidation process.\n      In summary, `class_record` ensures that class-related information is organized and formatted correctly within the JSON object format required for output generation. It helps create a comprehensive view of each class within the Python library files being processed by the ''consolidate_outputs'' script.'\n  load_details:\n    Inputs:\n    - path\n    Calls:\n    - path.read_bytes, raw.decode, yaml.load, isinstance, ValueError\n    Variables:\n    - details, path, raw, text\n    Returns:\n    - details\n    Purpose: 'The `load_details` function in the given context primarily focuses on loading data from ''.details.yaml'' files present within each library directory under the root specified during script execution. It reads the contents of these files and decodes them using the appropriate encoding (''utf-8'' by default but can handle ''cp1252'' encoding for older versions that wrote outputs in that format. This function uses the YAML loader provided by the ''pyyaml'' library (falling back to a safer loader if not available). Its primary purpose is to extract structured data related to Python source files from ''.details.yaml'', which contains information about file dependencies, constants, functions, classes, call graph nodes and edges, etc., required for consolidation into JSONL format.\n      The `load_details(path)` method takes a ''Path'' object representing a ''.details.yaml'' file as input. It starts by reading the file contents into ''raw'' bytes, attempts to decode it using ''utf-8'' encoding initially but falls back to ''cp1252'' if an exception occurs. Then, it uses ''yaml.load'' to parse the YAML data into a Python dictionary (''details'') containing all necessary information about the Python source file. If the file cannot be loaded due to an error, it raises a ''ValueError'' exception. This function is crucial for initializing data structures needed for further processing in the script.'\n  read_instruct:\n    Inputs:\n    - instruct_path\n    Calls:\n    - instruct_path.is_file, json.loads, instruct_path.read_text, isinstance\n    Variables:\n    - instruct_path, rows\n    Returns:\n    - '[], [row for row in rows if isinstance(row, dict)]'\n    Purpose: 'The `read_instruct` function in the given context primarily focuses on handling ''.instruct.json'' files within each library directory generated by the ''py2dataset'' tool. Its main purpose is to extract relevant information from these files when loading details files fail due to encoding issues in older versions that used Windows locale encoding (cp1252). If an ''.instruct.json'' file exists alongside a ''.details.yaml'', `read_instruct` reads its contents and returns a list of dictionaries representing each row in the JSON file. This list is used to recover missing details from instruct rows by reconstructing file information when necessary during the consolidation process.\n      The function calls involve checking if the instruct_path is a file using `instruct_path.is_file()`, loading JSON contents using `json.loads()`, and reading text from the file using `instruct_path.read_text(encoding=\"utf-8\")`. It then iterates through the rows in the JSON file, ensuring each row is a dictionary before adding it to the list if it exists. In summary, `read_instruct` serves as a backup mechanism to retrieve data from ''.instruct.json'' files when loading ''.details.yaml'' fails due to encoding inconsistencies in older versions of ''py2dataset''.'\n  find_doc:\n    Inputs:\n    - file_info, rows, purpose_prefix\n    Calls:\n    - file_info.get, isinstance, doc.strip, as_text(row.get('instruction')).startswith, as_text, row.get, as_text(row.get('output')).strip\n    Variables:\n    - doc, file_info, purpose_prefix, row, rows\n    Returns:\n    - doc.strip(), as_text(row.get('output')).strip(), ''\n    Purpose: The function `find_doc` in the given context primarily focuses on retrieving the documentation string associated with a Python source code file within the consolidation process of 'py2dataset' output files. Its main purpose is to search for the file's documentation within two possible sources - either from the 'details.yaml' file under the key 'file_info' named 'purpose' or from the matching row in the '.instruct.json' file when the former doesn't contain any documentation. It ensures that if present in the '.instruct.json', the documentation corresponds to the specified purpose prefix pattern ('I) Describe the Purpose'). This function utilizes several built-in methods like `find`, `strip`, `get`, and external string manipulation operations to extract the required documentation string. It takes three inputs - `file_info` (a dictionary containing metadata), `rows` (a list of dictionaries from '.instruct.json'), and `purpose_prefix` (the expected documentation prefix string. After processing these inputs, it returns either the extracted documentation string or an empty string if no suitable documentation is found. This function plays a crucial role in consolidating relevant information for each file during the script's operation to generate JSONL files with necessary metadata.\n  strip_fence:\n    Inputs:\n    - text\n    Calls:\n    - text.startswith, text.find, text.endswith, len\n    Variables:\n    - newline, text\n    Returns:\n    - text\n    Purpose: The `strip_fence` function in the given Python code primarily aims to remove outer ```python``` fence characters from a provided input text string. Its main purpose is to undo the formatting used by the 'py2dataset' tool while handling '.instruct.json' files. These files wrap their input content between ```python and ``` markers. Within the function, it checks if the text starts with ```python```, finds the index of the first newline after that marker ('text.find(newline)'), determines the end position when it encounters ``` character ('text.endswith(\"\\n```') or just before it ('text.endswith(\"```')', whichever comes first), and then returns the text between these boundaries excluding the fence characters. This processed text is usually the actual code snippet needed for further analysis or documentation extraction. In summary, `strip_fence` simplifies input strings by stripping off the ```python``` delimiters present around the code fragments in '.instruct.json' files.\n  reanalyze:\n    Inputs:\n    - code\n    Calls:\n    - _analyzer, ast.parse, module.CodeVisitor, visitor.analyze, module.code_graph, module.CallResolver\n    Variables:\n    - code, graph, module, tree, visitor\n    Returns:\n    - 'None, {''file_info'': {''file_dependencies'': visitor.file_info[''file_dependencies''], ''file_constants'': visitor.file_info[''file_constants''], ''entire_code_graph'': graph}, ''functions'': visitor.functions, ''classes'': visitor.classes}'\n    Purpose: The `reanalyze` function in the given context primarily focuses on rederiving the necessary data structures from Python source code when loading '.details.yaml' files fail or are unavailable. It serves as a recovery mechanism to extract relevant information using py2dataset's built-in Abstract Syntax Tree (AST) analysis if accessible through the `_analyzer()` function call. This function attempts to reconstruct details about functions, classes, dependencies, constants, documentation, and call graphs by parsing the provided code string argument. It returns an optional dictionary containing the consolidated details if successful analysis is performed; otherwise, it returns None. This process becomes crucial when older versions of '.details.yaml' files were written in the Windows locale encoding (cp1252) or when Python syntax causes issues for py2dataset's analysis. The `reanalyze` function plays a significant role in ensuring comprehensive data extraction even from challenging scenarios where loading '.details.yaml' files may not be feasible.\n  recover_from_instruct:\n    Inputs:\n    - rows, purpose_prefix\n    Calls:\n    - max, as_text, row.get, strip_fence, code.strip, reanalyze, find_doc\n    Variables:\n    - code, details, longest, purpose_prefix, rows, source\n    Returns:\n    - (None, ''), (details, source)\n    Purpose: 'The ''recover_from_instruct'' function in the given context primarily focuses on recovering data from ''.instruct.json'' files when ''.details.yaml'' files are unavailable or contain errors. It aims to rebuild a details-shaped dictionary from the available ''.instruct.json'' rows to create a consistent format for further processing. This function handles situations where ''.details.yaml'' files couldn''t be parsed or are missing but ''.instruct.json'' files exist, ensuring data extraction from them to generate the required JSON record format.\n      The function takes two main inputs - ''rows'', a list of dictionaries representing ''.instruct.json'' file rows, and ''purpose_prefix'', which helps identify the documentation row related to file purpose. It starts by finding the longest input string from rows as it represents the entire Python source code fragment within an instruct row. Then, it tries to retrieve the source type (''details'', ''instruct+reanalysis'', or ''instruct'') by checking if ''.details.yaml'' data exists and is valid. If not, it attempts recovery using ''.instruct.json'' rows by calling ''reanalyze'' to rederive functions, classes, and call graph using py2dataset''s AST analysis (if available). If successful, it builds a record dictionary using ''build_record'' with extracted information from ''.instruct.json'' rows and the purpose prefix text if present. If any step fails, it adds the path and error message to ''stats[\"failures\"] list. Overall, ''recover_from_instruct'' plays a crucial role in handling alternative data sources when primary ''.details.yaml'' files are inaccessible or corrupted while maintaining consistency in output generation.'\n  build_record:\n    Inputs:\n    - library, rel_path, details, doc, source\n    Calls:\n    - details.get, as_text, file_info.get, hashlib.sha1(code.encode('utf-8')).hexdigest, hashlib.sha1, code.encode, as_list, member_record, (details.get('functions') or {}).items, isinstance, class_record, (details.get('classes') or {}).items, list, graph.get\n    Variables:\n    - code, details, doc, file_info, graph, library, rel_path, source\n    Returns:\n    - '{''library'': library, ''path'': rel_path, ''sha1'': hashlib.sha1(code.encode(''utf-8'')).hexdigest(), ''source'': source, ''code'': code, ''doc'': doc, ''dependencies'': as_list(file_info.get(''file_dependencies'')), ''constants'': as_list(file_info.get(''file_constants'')), ''functions'': [member_record(name, ''function'', info) for name, info in (details.get(''functions'') or {}).items() if isinstance(info, dict)], ''classes'': [class_record(name, info) for name, info in (details.get(''classes'') or {}).items() if isinstance(info, dict)], ''call_graph'': {''nodes'': list(graph.get(''nodes'') or []), ''edges'': list(graph.get(''edges'') or [])}}'\n    Purpose: 'The ''build_record'' function in the given context plays a crucial role within the consolidate_outputs.py script as it generates a detailed JSON object representing a single record for a specific library file during the consolidation process. This function takes four primary inputs - ''library'', ''rel_path'', ''details'' (containing parsed information from ''.details.yaml'' file), ''doc'' (documentation string), and ''source'' indicating the source of data extraction (''details'', ''instruct+reanalysis'', or ''instruct''). Its main purpose is to construct a comprehensive dictionary structure containing metadata about a Python source code file.\n      Within this function, various operations are performed such as fetching necessary data from the given inputs, calculating SHA1 hash for code files, extracting library-specific details like file dependencies, constants, functions, classes, call graph nodes and edges, and incorporating documentation if available. It also includes additional details such as library name, file path relative to the root directory, SHA1 hash of the code, source type, code content, documentation string, dependencies list, constants list, functions list with their attributes, classes list with their attributes and methods, nodes and edges for call graph representation. If a ''.summary.puml'' file exists, it adds summary_puml to the JSON object. Finally, this function returns the constructed JSON object ready to be written into the output JSONL file.\n      In summary, ''build_record'' creates a consolidated data structure for each library file in the JSON format required for further processing and output generation in the script''s workflow.'\n  consolidate_library:\n    Inputs:\n    - root, library, output_dir, purpose_prefix\n    Calls:\n    - time.time, Path, stats.update, sorted, lib_dir.rglob, len, gzip.open, (details_path.parent / source_name).relative_to(lib_dir).as_posix, (details_path.parent / source_name).relative_to, details_path.with_name, load_details, read_instruct, recover_from_instruct, stats['failures'].append, str(e).splitlines, str, details.get, str(file_info.get('purpose') or '').strip, file_info.get, find_doc, build_record, summary_puml.is_file, summary_puml.read_text, out.write, json.dumps, bool, sum, record['code'].encode, out_path.stat, round\n    Variables:\n    - details, details_files, details_path, doc, file_info, instruct_path, lib_dir, library, out, out_path, output_dir, purpose_prefix, record, rel_path, root, rows, source, source_name, started, stats, summary_puml\n    Returns:\n    - stats\n    Purpose: 'The ''consolidate_library'' function is a crucial part of the ''py2dataset/consolidate_outputs.py'' script responsible for handling the consolidation process of output files for a specific library into a single JSONL file. It operates within the context of parallel processing for multiple libraries present in the given root directory. This function takes three primary inputs - ''root'' (representing the root directory path), ''library'' (denoting the library name), and ''purpose_prefix'' (used to identify documentation rows). Its primary purpose is to read ''.details.yaml'' files from the library directory, recover data from ''.instruct.json'' files if needed, perform py2dataset''s AST analysis on Python source code files if available, build JSON records for each library file, and write them into ''.jsonl.gz'' format in the specified output directory.\n      During its execution, ''consolidate_library'' performs various tasks such as loading details from ''.details.yaml'' files using ''load_details'', reading ''.instruct.json'' files using ''read_instruct'', recovering data from these files with ''recover_from_instruct'', constructing JSON records with ''build_record'', logging progress and errors using ''logging.info'', and writing output files with ''gzip.open''. It also calculates statistics related to the consolidation process like the number of processed files, records with documentation, functions, classes, output file size, time taken, etc., and stores them in a dictionary named ''stats''. Finally, it logs the library''s progress after consolidation completion using ''_log_library''. This function plays a significant role in organizing data from multiple libraries into a more manageable format while providing valuable insights into the consolidation process.'\n  parse_args:\n    Inputs:\n    - argv\n    Calls:\n    - argparse.ArgumentParser, isinstance, parser.add_argument, ' '.join(value).strip, ' '.join, vars(parser.parse_args(argv[1:])).items, vars, parser.parse_args\n    Variables:\n    - argv, default, help_text, name, parser\n    Returns:\n    - '{name: '' ''.join(value).strip(''\"'') if isinstance(value, list) else value for name, value in vars(parser.parse_args(argv[1:])).items()}'\n    Purpose: The 'parse_args' function in the given context belongs to the Argparse module within Python's standard library and is utilized to extract command line arguments provided by users while running the script 'consolidate_outputs.py'. It helps in parsing input parameters passed after the script name ('consolidate_outputs.py') into meaningful variables within the program. This function configures an ArgumentParser object to define options with their respective default values and help texts. It then processes the arguments provided by the user through 'parser.parse_args(argv[1:])', which reads arguments from index 1 onwards in sys.argv list. The output is a dictionary containing parsed arguments with keys matching option names ('--root', '--output_dir', '--questions_pathname', '--libs', '--workers', and '--quiet') having joined values if they span multiple words. This function simplifies handling command line inputs and makes it easier to access them within the script without worrying about their complexity or format variations. In essence, 'parse_args' ensures organized accessibility to user-provided options for further processing in the codebase.\n  purpose_prefix_from:\n    Inputs:\n    - questions_pathname\n    Calls:\n    - json.loads, Path(questions_pathname).read_text, Path, question.get, str(question['text']).split, str\n    Variables:\n    - question, questions, questions_pathname\n    Returns:\n    - str(question['text']).split('{filename}')[0], DEFAULT_PURPOSE_PREFIX\n    Purpose: 'The `purpose_prefix_from` function in the given context primarily focuses on retrieving the text associated with the file_purpose question from a provided JSON file named ''py2dataset_questions.json''. This file contains a list of questions related to the py2dataset tool''s output analysis. The function aims to extract the text fragment up to ''{filename}'' within the question text corresponding to identifying the documentation purpose for each Python file. This extracted text serves as the default purpose prefix used during consolidation if no specific documentation row is found in the ''.details.yaml'' files. Its significance lies in ensuring consistent documentation recognition across different libraries processed by the script ''consolidate_outputs.py''.\n      In the code, this function is called when executing `purpose_prefix = purpose_prefix_from(params[\"questions_pathname\"]) within the `main()` function after parsing command line arguments. It helps maintain consistency in identifying the file purpose description while consolidating output files into JSONL format for each library. If the ''py2dataset_questions.json'' file doesn''t exist or doesn''t contain the required information, `DEFAULT_PURPOSE_PREFIX` serves as a fallback value which is set as \"I) Describe the Purpose\". This default string indicates that if no specific question matches the pattern ''{filename}'', the script assumes the documentation purpose starts with \"I) Describe...\" for each file.'\n  _log_library:\n    Inputs:\n    - stats\n    Calls:\n    - logging.info, len\n    Variables:\n    - recovered, stats\n    Purpose: The `_log_library` function plays a crucial role in providing feedback about the progress and outcomes of consolidating individual libraries during the execution of the 'consolidate_outputs.py' script. It logs relevant information after processing each library in the consolidation process. This function takes a dictionary 'stats' as input, which contains statistics gathered while working on a specific library. If any errors occurred during library processing, it will not log success details but only report the failure. Otherwise, it prints the library name along with various metrics such as the number of records generated, files processed, documentation presence, functions and classes detected, output file size in megabytes, total time taken, and a list of failed files if any. The '_log_library' helps maintain transparency about each library's progress within the overall consolidation process. It contributes to the comprehensive logging mechanism implemented in the code to keep track of the script's performance and identify potential issues if they arise.\n  _analyzer:\n    Calls:\n    - sys.path.insert, str, Path(__file__).resolve, Path\n    Variables:\n    - _ANALYZER\n    Returns:\n    - _ANALYZER or None\n    Purpose: The `_analyzer` variable in the given Python code serves as a placeholder for referencing py2dataset's internal analysis functionality within the consolidate_outputs script. It imports py2dataset's AST analysis module lazily (on-demand) to derive functions, classes, and call graphs from Python source code files during the consolidation process. This analysis helps extract necessary information from the source code to generate the desired JSON records for each library file. If the py2dataset module is successfully imported without any issues, `_analyzer` will hold the py2dataset instance; otherwise, it remains None. This lazy import ensures that the py2dataset module gets loaded only when needed, reducing potential overhead if it's not available or not required in other contexts. The primary role of `_analyzer` is to facilitate code analysis for better organization and consolidation of output files into JSONL format as per the script's purpose.\n  main:\n    Calls:\n    - parse_args, logging.getLogger().setLevel, logging.getLogger, Path, root.is_dir, logging.error, sys.exit, sorted, root.iterdir, d.is_dir, name.strip, params['libs'].split, ', '.join, output_dir.mkdir, purpose_prefix_from, int, os.cpu_count, max, min, len, logging.info, time.time, results.append, consolidate_library, str, _log_library, ProcessPoolExecutor, pool.submit, as_completed, future.result, results.sort, sum, s.get, round, root.resolve, datetime.now(timezone.utc).isoformat, datetime.now, (output_dir / 'manifest.json').write_text, json.dumps\n    Variables:\n    - future, futures, libraries, library, loader, manifest, missing, output_dir, params, pool, purpose_prefix, recovered, requested, results, root, started, stats, totals, wanted, workers\n    Purpose: The `main()` function serves as the entry point for executing the entire script in Python's context. It initiates the primary workflow after parsing command line arguments using `parse_args()`. It ensures logging configuration according to user preferences, manages library processing, and handles parallelization using multiple threads if specified. The main function consolidates data from multiple libraries into JSONL files while logging progress and errors. It initiates tasks like creating output directories, determining library lists based on given parameters, managing worker threads with `ProcessPoolExecutor`, and generating a manifest JSON file containing overall statistics. In essence, `main()` coordinates all operations within the consolidate_outputs script to achieve the desired output consolidation. It ensures error handling, logging messages, and time tracking while keeping track of various counters and statistics related to the consolidation process."
+    purpose: '
+
+
+        The Python file ''py2dataset/consolidate_outputs.py'' is a script designed to consolidate output files generated by the ''py2dataset'' tool into a single JSONL (JSON Line) file per library. It processes a directory containing multiple libraries and generates compressed JSONL files along with a manifest JSON file containing statistics about the consolidation process. The script handles various tasks such as loading and recovering data from ''.details.yaml'' and ''.instruct.json'' files, parsing documentation strings, running analysis on Python source code files using py2dataset''s own AST analysis (if available), and writing output files in parallel using multiple threads. Here are detailed explanations for each function/class method mentioned in the code:
+
+
+        1. `as_list(value)`:
+
+        - Inputs: A value
+
+        - Calls: isinstance, list, value.strip, text.startswith, text.endswith, ast.literal_eval
+
+        - Variables: parsed, text, value
+
+        - Returns: ''[]'' if value is None or a string list parsed from its representation, else [text] if a list couldn''t be parsed or [value] if it''s a simple list
+
+
+        2. `as_dict(value)`:
+
+        - Inputs: value
+
+        - Calls: isinstance, value.strip, json.loads
+
+        - Variables: parsed, value
+
+        - Returns: value if a dictionary, else {}
+
+
+        3. `find_doc(file_info, rows, purpose_prefix)`:
+
+        - Inputs: file_info, rows, purpose_prefix
+
+        - Calls: file_info.get, isinstance, doc.strip, as_text(row.get(''instruction'')).startswith, as_text(row.get(''output'')).strip
+
+        - Variables: doc, file_info, purpose_prefix, row, rows
+
+        - Returns: doc.strip() if present in file_info, else as_text(row.get(''output'')).strip() when matching the purpose prefix or ''''
+
+
+        4. `strip_fence(text)`:
+
+        - Inputs: text
+
+        - Calls: text.startswith, text.find, text.endswith
+
+        - Variables: newline
+
+        - Returns: text with removed outer ```python``` fence characters
+
+
+        5. `reanalyze(code)`:
+
+        - Inputs: code
+
+        - Calls: _analyzer(), ast.parse, module.CodeVisitor, visitor.analyze, module.CallResolver, graph = module.code_graph, module.CodeVisitor(code, tree)
+
+        - Variables: code, graph, module, tree, visitor
+
+        - Returns: Details dictionary if successful analysis else None
+
+
+        6. `recover_from_instruct(rows, purpose_prefix)`:
+
+        - Inputs: rows, purpose_prefix
+
+        - Calls: max, str(e).splitlines()[0][200], details_path, load_details, read_instruct, find_doc
+
+        - Variables: details, details_path, doc, source_name
+
+        - Returns: (None with failed recovery details dictionary, source if successful recovery details dictionary)
+
+
+        7. `build_record(library, rel_path, details, doc, source)`:
+
+        - Inputs: library, rel_path, details, doc, source
+
+        - Calls: details.get, file_info.get, hashlib.sha1(code.encode(''utf-8'')).hexdigest(), hashlib.sha1, as_list, member_record, class_record, graph.get, summary_puml.is_file, summary_puml.read_text, json.dumps, bool, sum, record[''code''].encode, out_path.stat, round
+
+        - Variables: details, details_path, doc, file_info, graph, library, rel_path, source, summary_puml
+
+        - Returns: JSON object representing a single record for a library file
+
+
+        8. `consolidate_library(root, library, output_dir, purpose_prefix)`:
+
+        - Inputs: root directory path, library name, output directory path, purpose prefix string
+
+        - Calls: sorted, load_details, read_instruct, recover_from_instruct, build_record, logging.info, Path(__file__).resolve(), datetime.now(timezone.utc).isoformat(), Path(), json.dumps, int, os.cpu_count(), min, len, logging.error, sys.exit, str(file_info.get(''purpose'') or '''', str(question[''text'']).split(''{filename}'')[0], consolidate_library
+
+        - Variables: details_files, instruct_path, details, doc, file_info, rows, source_name, started, stats, libs, wanted, libraries, future, futures, manifest, totals
+
+        - Returns: Consolidated library statistics dictionary
+
+
+        9. `parse_args(argv)`:
+
+        - Inputs: Command line arguments list
+
+        - Calls: argparse.ArgumentParser, isinstance, parser.add_argument, '' ''.join(value).strip, vars(parser.parse_args(argv[1:])).items, vars
+
+        - Variables: argv, default, help_text, name, parser
+
+        - Returns: Parsed arguments as a dictionary with specified keys having joined values if multi-word
+
+
+        10. `purpose_prefix_from(questions_pathname)`:
+
+        - Inputs: questions JSON file path
+
+        - Calls: json.loads, Path(questions_pathname).read_text, Path, question.get, str(question[''text'']).split, str
+
+        - Variables: question, questions, questions_pathname
+
+        - Returns: str(question[''text''] split up to ''{filename}'' or DEFAULT_PURPOSE_PREFIX
+
+
+        11. `_log_library(stats)`:
+
+        - Inputs: stats dictionary
+
+        - Calls: logging.info, len
+
+        - Variables: recovered, stats
+
+        - Returns: None if errors occurred, else logs library statistics
+
+
+        12. `_analyzer()`:
+
+        - Calls: sys.path.insert, str(Path(__file__).resolve(), Path
+
+        - Variables: _ANALYZER
+
+        - Returns: py2dataset''s AST analysis module if available else None
+
+
+        13. `main()`:
+
+        - Inputs: None
+
+        - Calls: parse_args, logging.getLogger().setLevel, logging.error, sys.exit, sorted, root.is_dir, d.is_dir, name.strip, params[''libs''].split, '', ''.join, output_dir.mkdir, purpose_prefix_from, int, os.cpu_count, max, min, len, logging.info, time.time, results.append, consolidate_library, str, _log_library, ProcessPoolExecutor, pool.submit, as_completed, future.result, results.sort, sum, s.get, round, root.resolve, datetime.now(timezone.utc).isoformat, datetime.now, (output_dir / ''manifest.json'').write_text, json.dumps
+
+        - Variables: future, futures, libraries, loader, manifest, missing, output_dir, params, pool, purpose_prefix, recovered, requested, results, root, started, stats, totals, wanted, workers
+
+        - Returns: None (as it''s a script entry point)
+
+
+        The script takes a root directory containing libraries produced by ''py2dataset'', an output directory path, an optional questions file path for documentation row recognition, and optional library names to process. It consolidates data from ''.details.yaml'' files into ''.jsonl.gz'' files while logging progress and errors. The main function parses command line arguments, sets up logging levels, checks library existence, manages parallel processing with multiple threads if specified, and generates a manifest JSON file containing overall statistics. Inputs for each function vary depending on their tasks - from loading YAML files to building JSON records for each library file. Returns range from single values to consolidated library statistics or error messages.'
+functions:
+    as_list:
+        function_name: as_list
+        function_code: "def as_list(value: Any) -> List:\n    \"\"\"Return `value` as a list, parsing the repr strings older outputs stored.\"\"\"\n    if value is None:\n        return []\n    if isinstance(value, (list, tuple)):\n        return list(value)\n    if isinstance(value, str):\n        text = value.strip()\n        if text.startswith('[') and text.endswith(']'):\n            try:\n                parsed = ast.literal_eval(text)\n                if isinstance(parsed, (list, tuple)):\n                    return list(parsed)\n            except (ValueError, SyntaxError):\n                pass\n        return [text] if text else []\n    return [value]"
+        function_docstring: Return `value` as a list, parsing the repr strings older outputs stored.
+        function_inputs:
+        - value
+        function_defaults: []
+        function_returns:
+        - '[]'
+        - list(value)
+        - list(parsed)
+        - '[text] if text else []'
+        - '[value]'
+        function_calls:
+        - isinstance
+        - list
+        - value.strip
+        - text.startswith
+        - text.endswith
+        - ast.literal_eval
+        function_call_inputs:
+            isinstance:
+            - value
+            - (list, tuple)
+            - str
+            - parsed
+            list:
+            - value
+            - parsed
+            value.strip: []
+            text.startswith:
+            - '''['''
+            text.endswith:
+            - ''']'''
+            ast.literal_eval:
+            - text
+        function_variables:
+        - parsed
+        - text
+        - value
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    as_dict:
+        function_name: as_dict
+        function_code: "def as_dict(value: Any) -> Dict:\n    \"\"\"Return `value` as a dict, parsing the repr strings older outputs stored.\"\"\"\n    if isinstance(value, dict):\n        return value\n    if isinstance(value, str) and value.strip().startswith('{'):\n        try:\n            parsed = ast.literal_eval(value.strip())\n            if isinstance(parsed, dict):\n                return parsed\n        except (ValueError, SyntaxError):\n            pass\n    return {}"
+        function_docstring: Return `value` as a dict, parsing the repr strings older outputs stored.
+        function_inputs:
+        - value
+        function_defaults: []
+        function_returns:
+        - value
+        - parsed
+        - '{}'
+        function_calls:
+        - isinstance
+        - value.strip().startswith
+        - value.strip
+        - ast.literal_eval
+        function_call_inputs:
+            isinstance:
+            - value
+            - dict
+            - str
+            - parsed
+            value.strip().startswith:
+            - '''{'''
+            value.strip: []
+            ast.literal_eval:
+            - value.strip()
+        function_variables:
+        - parsed
+        - value
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    as_text:
+        function_name: as_text
+        function_code: "def as_text(value: Any) -> str:\n    return value if isinstance(value, str) else '' if value is None else str(value)"
+        function_docstring: null
+        function_inputs:
+        - value
+        function_defaults: []
+        function_returns:
+        - value if isinstance(value, str) else '' if value is None else str(value)
+        function_calls:
+        - isinstance
+        - str
+        function_call_inputs:
+            isinstance:
+            - value
+            - str
+            str:
+            - value
+        function_variables:
+        - value
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    member_record:
+        function_name: member_record
+        function_code: "def member_record(name: str, prefix: str, info: Dict) -> Dict:\n    \"\"\"Normalise a function/method/class detail dict into the record schema.\"\"\"\n    record: Dict[str, Any] = {'name': name}\n    for field in MEMBER_FIELDS:\n        value = info.get(f'{prefix}_{field}')\n        if field == 'call_inputs':\n            record[field] = as_dict(value)\n        elif field in ('docstring', 'code'):\n            record[field] = as_text(value)\n        else:\n            record[field] = as_list(value)\n    return record"
+        function_docstring: Normalise a function/method/class detail dict into the record schema.
+        function_inputs:
+        - name
+        - prefix
+        - info
+        function_defaults: []
+        function_returns:
+        - record
+        function_calls:
+        - info.get
+        - as_dict
+        - as_text
+        - as_list
+        function_call_inputs:
+            info.get:
+            - f'{prefix}_{field}'
+            as_dict:
+            - value
+            as_text:
+            - value
+            as_list:
+            - value
+        function_variables:
+        - field
+        - info
+        - name
+        - prefix
+        - record
+        - value
+        function_decorators: []
+        function_annotations:
+        - Dict[str, Any]
+        function_properties: []
+    class_record:
+        function_name: class_record
+        function_code: "def class_record(name: str, info: Dict) -> Dict:\n    \"\"\"Class record: class-level fields plus one member record per method.\"\"\"\n    record = member_record(name, 'class', info)\n    for field in ('inputs', 'defaults'):\n        record.pop(field, None)\n    record['bases'] = as_list(info.get('class_inheritance'))\n    record['attributes'] = as_list(info.get('class_attributes'))\n    record['methods'] = [member_record(key[len('class_method_'):], 'method', method_info) for key, method_info in info.items() if key.startswith('class_method_') and isinstance(method_info, dict)]\n    return record"
+        function_docstring: 'Class record: class-level fields plus one member record per method.'
+        function_inputs:
+        - name
+        - info
+        function_defaults: []
+        function_returns:
+        - record
+        function_calls:
+        - member_record
+        - record.pop
+        - as_list
+        - info.get
+        - len
+        - info.items
+        - key.startswith
+        - isinstance
+        function_call_inputs:
+            member_record:
+            - name
+            - '''class'''
+            - info
+            - key[len('class_method_'):]
+            - '''method'''
+            - method_info
+            record.pop:
+            - field
+            - None
+            as_list:
+            - info.get('class_inheritance')
+            - info.get('class_attributes')
+            info.get:
+            - '''class_inheritance'''
+            - '''class_attributes'''
+            len:
+            - '''class_method_'''
+            info.items: []
+            key.startswith:
+            - '''class_method_'''
+            isinstance:
+            - method_info
+            - dict
+        function_variables:
+        - field
+        - info
+        - name
+        - record
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    load_details:
+        function_name: load_details
+        function_code: "def load_details(path: Path) -> Dict:\n    \"\"\"Parse a details.yaml, accepting the cp1252 encoding older versions wrote.\"\"\"\n    raw = path.read_bytes()\n    try:\n        text = raw.decode('utf-8')\n    except UnicodeDecodeError:\n        text = raw.decode('cp1252', errors='replace')\n    details = yaml.load(text, Loader=YAML_LOADER)\n    if not isinstance(details, dict) or 'file_info' not in details:\n        raise ValueError('no file_info mapping')\n    return details"
+        function_docstring: Parse a details.yaml, accepting the cp1252 encoding older versions wrote.
+        function_inputs:
+        - path
+        function_defaults: []
+        function_returns:
+        - details
+        function_calls:
+        - path.read_bytes
+        - raw.decode
+        - yaml.load
+        - isinstance
+        - ValueError
+        function_call_inputs:
+            path.read_bytes: []
+            raw.decode:
+            - '''utf-8'''
+            - '''cp1252'''
+            yaml.load:
+            - text
+            isinstance:
+            - details
+            - dict
+            ValueError:
+            - '''no file_info mapping'''
+        function_variables:
+        - details
+        - path
+        - raw
+        - text
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    read_instruct:
+        function_name: read_instruct
+        function_code: "def read_instruct(instruct_path: Path) -> List[Dict]:\n    if not instruct_path.is_file():\n        return []\n    try:\n        rows = json.loads(instruct_path.read_text(encoding='utf-8'))\n    except (OSError, ValueError):\n        return []\n    if not isinstance(rows, list):\n        return []\n    return [row for row in rows if isinstance(row, dict)]"
+        function_docstring: null
+        function_inputs:
+        - instruct_path
+        function_defaults: []
+        function_returns:
+        - '[]'
+        - '[]'
+        - '[]'
+        - '[row for row in rows if isinstance(row, dict)]'
+        function_calls:
+        - instruct_path.is_file
+        - json.loads
+        - instruct_path.read_text
+        - isinstance
+        function_call_inputs:
+            instruct_path.is_file: []
+            json.loads:
+            - instruct_path.read_text(encoding='utf-8')
+            instruct_path.read_text: []
+            isinstance:
+            - rows
+            - list
+            - row
+            - dict
+        function_variables:
+        - instruct_path
+        - rows
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    find_doc:
+        function_name: find_doc
+        function_code: "def find_doc(file_info: Dict, rows: List[Dict], purpose_prefix: str) -> str:\n    \"\"\"The file_purpose answer: from file_info when present, else the instruct row.\"\"\"\n    doc = file_info.get('purpose')\n    if isinstance(doc, str) and doc.strip():\n        return doc.strip()\n    for row in rows:\n        if as_text(row.get('instruction')).startswith(purpose_prefix):\n            return as_text(row.get('output')).strip()\n    return ''"
+        function_docstring: 'The file_purpose answer: from file_info when present, else the instruct row.'
+        function_inputs:
+        - file_info
+        - rows
+        - purpose_prefix
+        function_defaults: []
+        function_returns:
+        - doc.strip()
+        - as_text(row.get('output')).strip()
+        - ''''''
+        function_calls:
+        - file_info.get
+        - isinstance
+        - doc.strip
+        - as_text(row.get('instruction')).startswith
+        - as_text
+        - row.get
+        - as_text(row.get('output')).strip
+        function_call_inputs:
+            file_info.get:
+            - '''purpose'''
+            isinstance:
+            - doc
+            - str
+            doc.strip: []
+            as_text(row.get('instruction')).startswith:
+            - purpose_prefix
+            as_text:
+            - row.get('instruction')
+            - row.get('output')
+            row.get:
+            - '''instruction'''
+            - '''output'''
+            as_text(row.get('output')).strip: []
+        function_variables:
+        - doc
+        - file_info
+        - purpose_prefix
+        - row
+        - rows
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    strip_fence:
+        function_name: strip_fence
+        function_code: "def strip_fence(text: str) -> str:\n    \"\"\"Undo the ```python fence the instruct rows wrap their input in.\"\"\"\n    if text.startswith('```'):\n        newline = text.find('\\n')\n        text = text[newline + 1:] if newline != -1 else ''\n        if text.endswith('\\n```'):\n            text = text[:-len('\\n```')]\n        elif text.endswith('```'):\n            text = text[:-len('```')]\n    return text"
+        function_docstring: Undo the ```python fence the instruct rows wrap their input in.
+        function_inputs:
+        - text
+        function_defaults: []
+        function_returns:
+        - text
+        function_calls:
+        - text.startswith
+        - text.find
+        - text.endswith
+        - len
+        function_call_inputs:
+            text.startswith:
+            - '''```'''
+            text.find:
+            - '''\n'''
+            text.endswith:
+            - '''\n```'''
+            - '''```'''
+            len:
+            - '''\n```'''
+            - '''```'''
+        function_variables:
+        - newline
+        - text
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    _analyzer:
+        function_name: _analyzer
+        function_code: "def _analyzer() -> Any:\n    \"\"\"py2dataset's own AST analysis, imported lazily (it pulls in matplotlib).\"\"\"\n    global _ANALYZER\n    if _ANALYZER is None:\n        sys.path.insert(0, str(Path(__file__).resolve().parent))\n        try:\n            import py2dataset\n            _ANALYZER = py2dataset\n        except Exception:\n            _ANALYZER = False\n    return _ANALYZER or None"
+        function_docstring: py2dataset's own AST analysis, imported lazily (it pulls in matplotlib).
+        function_inputs: []
+        function_defaults: []
+        function_returns:
+        - _ANALYZER or None
+        function_calls:
+        - sys.path.insert
+        - str
+        - Path(__file__).resolve
+        - Path
+        function_call_inputs:
+            sys.path.insert:
+            - '0'
+            - str(Path(__file__).resolve().parent)
+            str:
+            - Path(__file__).resolve().parent
+            Path(__file__).resolve: []
+            Path:
+            - __file__
+        function_variables:
+        - _ANALYZER
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    reanalyze:
+        function_name: reanalyze
+        function_code: "def reanalyze(code: str) -> Optional[Dict]:\n    \"\"\"Re-derive functions, classes and the call graph from source with py2dataset.\"\"\"\n    module = _analyzer()\n    if module is None:\n        return None\n    try:\n        tree = ast.parse(code)\n        visitor = module.CodeVisitor(code, tree)\n        visitor.analyze()\n        graph = module.code_graph(visitor.file_info['file_summary'], module.CallResolver(visitor.functions, visitor.classes))\n    except Exception:\n        return None\n    return {'file_info': {'file_dependencies': visitor.file_info['file_dependencies'], 'file_constants': visitor.file_info['file_constants'], 'entire_code_graph': graph}, 'functions': visitor.functions, 'classes': visitor.classes}"
+        function_docstring: Re-derive functions, classes and the call graph from source with py2dataset.
+        function_inputs:
+        - code
+        function_defaults: []
+        function_returns:
+        - None
+        - None
+        - '{''file_info'': {''file_dependencies'': visitor.file_info[''file_dependencies''], ''file_constants'': visitor.file_info[''file_constants''], ''entire_code_graph'': graph}, ''functions'': visitor.functions, ''classes'': visitor.classes}'
+        function_calls:
+        - _analyzer
+        - ast.parse
+        - module.CodeVisitor
+        - visitor.analyze
+        - module.code_graph
+        - module.CallResolver
+        function_call_inputs:
+            _analyzer: []
+            ast.parse:
+            - code
+            module.CodeVisitor:
+            - code
+            - tree
+            visitor.analyze: []
+            module.code_graph:
+            - visitor.file_info['file_summary']
+            - module.CallResolver(visitor.functions, visitor.classes)
+            module.CallResolver:
+            - visitor.functions
+            - visitor.classes
+        function_variables:
+        - code
+        - graph
+        - module
+        - tree
+        - visitor
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    recover_from_instruct:
+        function_name: recover_from_instruct
+        function_code: "def recover_from_instruct(rows: List[Dict], purpose_prefix: str) -> Tuple[Optional[Dict], str]:\n    \"\"\"Rebuild a details-shaped dict from the instruct rows. Returns (details, source).\"\"\"\n    longest = max((as_text(row.get('input')) for row in rows), key=len, default='')\n    code = strip_fence(longest)\n    if not code.strip():\n        return (None, '')\n    details = reanalyze(code)\n    source = 'instruct+reanalysis' if details else 'instruct'\n    details = details or {'file_info': {}, 'functions': {}, 'classes': {}}\n    details['file_info']['file_code'] = code\n    details['file_info']['purpose'] = find_doc({}, rows, purpose_prefix)\n    return (details, source)"
+        function_docstring: Rebuild a details-shaped dict from the instruct rows. Returns (details, source).
+        function_inputs:
+        - rows
+        - purpose_prefix
+        function_defaults: []
+        function_returns:
+        - (None, '')
+        - (details, source)
+        function_calls:
+        - max
+        - as_text
+        - row.get
+        - strip_fence
+        - code.strip
+        - reanalyze
+        - find_doc
+        function_call_inputs:
+            max:
+            - (as_text(row.get('input')) for row in rows)
+            as_text:
+            - row.get('input')
+            row.get:
+            - '''input'''
+            strip_fence:
+            - longest
+            code.strip: []
+            reanalyze:
+            - code
+            find_doc:
+            - '{}'
+            - rows
+            - purpose_prefix
+        function_variables:
+        - code
+        - details
+        - longest
+        - purpose_prefix
+        - rows
+        - source
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    build_record:
+        function_name: build_record
+        function_code: "def build_record(library: str, rel_path: str, details: Dict, doc: str, source: str) -> Dict:\n    file_info = details.get('file_info') or {}\n    code = as_text(file_info.get('file_code'))\n    graph = file_info.get('entire_code_graph') or {}\n    return {'library': library, 'path': rel_path, 'sha1': hashlib.sha1(code.encode('utf-8')).hexdigest(), 'source': source, 'code': code, 'doc': doc, 'dependencies': as_list(file_info.get('file_dependencies')), 'constants': as_list(file_info.get('file_constants')), 'functions': [member_record(name, 'function', info) for name, info in (details.get('functions') or {}).items() if isinstance(info, dict)], 'classes': [class_record(name, info) for name, info in (details.get('classes') or {}).items() if isinstance(info, dict)], 'call_graph': {'nodes': list(graph.get('nodes') or []), 'edges': list(graph.get('edges') or [])}}"
+        function_docstring: null
+        function_inputs:
+        - library
+        - rel_path
+        - details
+        - doc
+        - source
+        function_defaults: []
+        function_returns:
+        - '{''library'': library, ''path'': rel_path, ''sha1'': hashlib.sha1(code.encode(''utf-8'')).hexdigest(), ''source'': source, ''code'': code, ''doc'': doc, ''dependencies'': as_list(file_info.get(''file_dependencies'')), ''constants'': as_list(file_info.get(''file_constants'')), ''functions'': [member_record(name, ''function'', info) for name, info in (details.get(''functions'') or {}).items() if isinstance(info, dict)], ''classes'': [class_record(name, info) for name, info in (details.get(''classes'') or {}).items() if isinstance(info, dict)], ''call_graph'': {''nodes'': list(graph.get(''nodes'') or []), ''edges'': list(graph.get(''edges'') or [])}}'
+        function_calls:
+        - details.get
+        - as_text
+        - file_info.get
+        - hashlib.sha1(code.encode('utf-8')).hexdigest
+        - hashlib.sha1
+        - code.encode
+        - as_list
+        - member_record
+        - (details.get('functions') or {}).items
+        - isinstance
+        - class_record
+        - (details.get('classes') or {}).items
+        - list
+        - graph.get
+        function_call_inputs:
+            details.get:
+            - '''file_info'''
+            - '''functions'''
+            - '''classes'''
+            as_text:
+            - file_info.get('file_code')
+            file_info.get:
+            - '''file_code'''
+            - '''entire_code_graph'''
+            - '''file_dependencies'''
+            - '''file_constants'''
+            hashlib.sha1(code.encode('utf-8')).hexdigest: []
+            hashlib.sha1:
+            - code.encode('utf-8')
+            code.encode:
+            - '''utf-8'''
+            as_list:
+            - file_info.get('file_dependencies')
+            - file_info.get('file_constants')
+            member_record:
+            - name
+            - '''function'''
+            - info
+            (details.get('functions') or {}).items: []
+            isinstance:
+            - info
+            - dict
+            class_record:
+            - name
+            - info
+            (details.get('classes') or {}).items: []
+            list:
+            - graph.get('nodes') or []
+            - graph.get('edges') or []
+            graph.get:
+            - '''nodes'''
+            - '''edges'''
+        function_variables:
+        - code
+        - details
+        - doc
+        - file_info
+        - graph
+        - library
+        - rel_path
+        - source
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    consolidate_library:
+        function_name: consolidate_library
+        function_code: "def consolidate_library(root: str, library: str, output_dir: str, purpose_prefix: str) -> Dict:\n    \"\"\"Write <library>.jsonl.gz from every *.details.yaml under root/library.\"\"\"\n    started = time.time()\n    lib_dir = Path(root) / library\n    out_path = Path(output_dir) / f'{library}.jsonl.gz'\n    stats: Dict[str, Any] = {'library': library, 'output': out_path.name}\n    stats.update({key: 0 for key in COUNTERS})\n    stats['failures'] = []\n    details_files = sorted(lib_dir.rglob('*.details.yaml'))\n    stats['files'] = len(details_files)\n    with gzip.open(out_path, 'wt', encoding='utf-8', compresslevel=6) as out:\n        for details_path in details_files:\n            source_name = details_path.name[:-len('.details.yaml')]\n            rel_path = (details_path.parent / source_name).relative_to(lib_dir).as_posix()\n            instruct_path = details_path.with_name(f'{source_name}.instruct.json')\n            rows: List[Dict] = []\n            source = 'details'\n            try:\n                details = load_details(details_path)\n            except Exception as e:\n                rows = read_instruct(instruct_path)\n                details, source = recover_from_instruct(rows, purpose_prefix)\n                if details is None:\n                    stats['failures'].append({'path': rel_path, 'error': str(e).splitlines()[0][:200]})\n                    continue\n            file_info = details.get('file_info') or {}\n            if not str(file_info.get('purpose') or '').strip() and (not rows):\n                rows = read_instruct(instruct_path)\n            doc = find_doc(file_info, rows, purpose_prefix)\n            record = build_record(library, rel_path, details, doc, source)\n            summary_puml = details_path.with_name(f'{source_name}.summary.puml')\n            if summary_puml.is_file():\n                record['summary_puml'] = summary_puml.read_text(encoding='utf-8')\n            out.write(json.dumps(record, ensure_ascii=False) + '\\n')\n            stats['records'] += 1\n            stats[{'details': 'from_details', 'instruct+reanalysis': 'recovered_reanalyzed', 'instruct': 'recovered_code_only'}[source]] += 1\n            stats['with_doc'] += bool(doc)\n            stats['functions'] += len(record['functions'])\n            stats['classes'] += len(record['classes'])\n            stats['methods'] += sum((len(c['methods']) for c in record['classes']))\n            stats['code_bytes'] += len(record['code'].encode('utf-8'))\n            stats['doc_chars'] += len(doc)\n    stats['output_bytes'] = out_path.stat().st_size\n    stats['seconds'] = round(time.time() - started, 1)\n    return stats"
+        function_docstring: Write <library>.jsonl.gz from every *.details.yaml under root/library.
+        function_inputs:
+        - root
+        - library
+        - output_dir
+        - purpose_prefix
+        function_defaults: []
+        function_returns:
+        - stats
+        function_calls:
+        - time.time
+        - Path
+        - stats.update
+        - sorted
+        - lib_dir.rglob
+        - len
+        - gzip.open
+        - (details_path.parent / source_name).relative_to(lib_dir).as_posix
+        - (details_path.parent / source_name).relative_to
+        - details_path.with_name
+        - load_details
+        - read_instruct
+        - recover_from_instruct
+        - stats['failures'].append
+        - str(e).splitlines
+        - str
+        - details.get
+        - str(file_info.get('purpose') or '').strip
+        - file_info.get
+        - find_doc
+        - build_record
+        - summary_puml.is_file
+        - summary_puml.read_text
+        - out.write
+        - json.dumps
+        - bool
+        - sum
+        - record['code'].encode
+        - out_path.stat
+        - round
+        function_call_inputs:
+            time.time: []
+            Path:
+            - root
+            - output_dir
+            stats.update:
+            - '{key: 0 for key in COUNTERS}'
+            sorted:
+            - lib_dir.rglob('*.details.yaml')
+            lib_dir.rglob:
+            - '''*.details.yaml'''
+            len:
+            - details_files
+            - '''.details.yaml'''
+            - record['functions']
+            - record['classes']
+            - c['methods']
+            - record['code'].encode('utf-8')
+            - doc
+            gzip.open:
+            - out_path
+            - '''wt'''
+            (details_path.parent / source_name).relative_to(lib_dir).as_posix: []
+            (details_path.parent / source_name).relative_to:
+            - lib_dir
+            details_path.with_name:
+            - f'{source_name}.instruct.json'
+            - f'{source_name}.summary.puml'
+            load_details:
+            - details_path
+            read_instruct:
+            - instruct_path
+            recover_from_instruct:
+            - rows
+            - purpose_prefix
+            stats['failures'].append:
+            - '{''path'': rel_path, ''error'': str(e).splitlines()[0][:200]}'
+            str(e).splitlines: []
+            str:
+            - e
+            - file_info.get('purpose') or ''
+            details.get:
+            - '''file_info'''
+            str(file_info.get('purpose') or '').strip: []
+            file_info.get:
+            - '''purpose'''
+            find_doc:
+            - file_info
+            - rows
+            - purpose_prefix
+            build_record:
+            - library
+            - rel_path
+            - details
+            - doc
+            - source
+            summary_puml.is_file: []
+            summary_puml.read_text: []
+            out.write:
+            - json.dumps(record, ensure_ascii=False) + '\n'
+            json.dumps:
+            - record
+            bool:
+            - doc
+            sum:
+            - (len(c['methods']) for c in record['classes'])
+            record['code'].encode:
+            - '''utf-8'''
+            out_path.stat: []
+            round:
+            - time.time() - started
+            - '1'
+        function_variables:
+        - details
+        - details_files
+        - details_path
+        - doc
+        - file_info
+        - instruct_path
+        - lib_dir
+        - library
+        - out
+        - out_path
+        - output_dir
+        - purpose_prefix
+        - record
+        - rel_path
+        - root
+        - rows
+        - source
+        - source_name
+        - started
+        - stats
+        - summary_puml
+        function_decorators: []
+        function_annotations:
+        - Dict[str, Any]
+        - List[Dict]
+        function_properties: []
+    parse_args:
+        function_name: parse_args
+        function_code: "def parse_args(argv: List[str]) -> Dict:\n    \"\"\"Parse CLI arguments. A path may span several words (unquoted spaces).\"\"\"\n    parser = argparse.ArgumentParser(description='Fold a py2dataset output tree into one JSONL per library.', allow_abbrev=False)\n    for name, default, help_text in CLI_OPTIONS:\n        if isinstance(default, bool):\n            parser.add_argument(f'--{name}', action='store_true', help=help_text)\n        else:\n            parser.add_argument(f'--{name}', nargs='+', default=[default], metavar='VALUE', help=f'{help_text} Default: {default}' if default else help_text)\n    return {name: ' '.join(value).strip('\"') if isinstance(value, list) else value for name, value in vars(parser.parse_args(argv[1:])).items()}"
+        function_docstring: Parse CLI arguments. A path may span several words (unquoted spaces).
+        function_inputs:
+        - argv
+        function_defaults: []
+        function_returns:
+        - '{name: '' ''.join(value).strip(''"'') if isinstance(value, list) else value for name, value in vars(parser.parse_args(argv[1:])).items()}'
+        function_calls:
+        - argparse.ArgumentParser
+        - isinstance
+        - parser.add_argument
+        - ''' ''.join(value).strip'
+        - ''' ''.join'
+        - vars(parser.parse_args(argv[1:])).items
+        - vars
+        - parser.parse_args
+        function_call_inputs:
+            argparse.ArgumentParser: []
+            isinstance:
+            - default
+            - bool
+            - value
+            - list
+            parser.add_argument:
+            - f'--{name}'
+            ''' ''.join(value).strip':
+            - '''"'''
+            ''' ''.join':
+            - value
+            vars(parser.parse_args(argv[1:])).items: []
+            vars:
+            - parser.parse_args(argv[1:])
+            parser.parse_args:
+            - argv[1:]
+        function_variables:
+        - argv
+        - default
+        - help_text
+        - name
+        - parser
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    purpose_prefix_from:
+        function_name: purpose_prefix_from
+        function_code: "def purpose_prefix_from(questions_pathname: str) -> str:\n    \"\"\"Text of the file_purpose question up to {filename}, or the historic default.\"\"\"\n    try:\n        questions = json.loads(Path(questions_pathname).read_text(encoding='utf-8'))\n        for question in questions:\n            if question.get('id') == 'file_purpose':\n                return str(question['text']).split('{filename}')[0]\n    except (OSError, ValueError, KeyError, AttributeError, TypeError):\n        pass\n    return DEFAULT_PURPOSE_PREFIX"
+        function_docstring: Text of the file_purpose question up to {filename}, or the historic default.
+        function_inputs:
+        - questions_pathname
+        function_defaults: []
+        function_returns:
+        - str(question['text']).split('{filename}')[0]
+        - DEFAULT_PURPOSE_PREFIX
+        function_calls:
+        - json.loads
+        - Path(questions_pathname).read_text
+        - Path
+        - question.get
+        - str(question['text']).split
+        - str
+        function_call_inputs:
+            json.loads:
+            - Path(questions_pathname).read_text(encoding='utf-8')
+            Path(questions_pathname).read_text: []
+            Path:
+            - questions_pathname
+            question.get:
+            - '''id'''
+            str(question['text']).split:
+            - '''{filename}'''
+            str:
+            - question['text']
+        function_variables:
+        - question
+        - questions
+        - questions_pathname
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    _log_library:
+        function_name: _log_library
+        function_code: "def _log_library(stats: Dict) -> None:\n    if 'error' in stats:\n        return\n    recovered = stats['recovered_reanalyzed'] + stats['recovered_code_only']\n    logging.info(f\"{stats['library']}: {stats['records']}/{stats['files']} files, {stats['with_doc']} with doc, {stats['functions'] + stats['methods']} functions+methods, {stats['classes']} classes, {stats['output_bytes'] / 1000000.0:.1f} MB, {stats['seconds']}s\" + (f', {recovered} recovered from instruct' if recovered else '') + (f\", {len(stats['failures'])} FAILED\" if stats['failures'] else ''))"
+        function_docstring: null
+        function_inputs:
+        - stats
+        function_defaults: []
+        function_returns:
+        - None
+        function_calls:
+        - logging.info
+        - len
+        function_call_inputs:
+            logging.info:
+            - 'f"{stats[''library'']}: {stats[''records'']}/{stats[''files'']} files, {stats[''with_doc'']} with doc, {stats[''functions''] + stats[''methods'']} functions+methods, {stats[''classes'']} classes, {stats[''output_bytes''] / 1000000.0:.1f} MB, {stats[''seconds'']}s" + (f'', {recovered} recovered from instruct'' if recovered else '''') + (f", {len(stats[''failures''])} FAILED" if stats[''failures''] else '''')'
+            len:
+            - stats['failures']
+        function_variables:
+        - recovered
+        - stats
+        function_decorators: []
+        function_annotations: []
+        function_properties: []
+    main:
+        function_name: main
+        function_code: "def main() -> None:\n    params = parse_args(sys.argv)\n    if params['quiet']:\n        logging.getLogger().setLevel(logging.WARNING)\n    root = Path(params['root'])\n    if not root.is_dir():\n        logging.error(f'Not a directory: {root}')\n        sys.exit(1)\n    libraries = sorted((d.name for d in root.iterdir() if d.is_dir()))\n    if params['libs']:\n        wanted = [name.strip() for name in params['libs'].split(',') if name.strip()]\n        missing = [name for name in wanted if name not in libraries]\n        if missing:\n            logging.error(f\"Not under {root}: {', '.join(missing)}\")\n            sys.exit(1)\n        libraries = wanted\n    if not libraries:\n        logging.error(f'No library directories under {root}')\n        sys.exit(1)\n    output_dir = Path(params['output_dir'])\n    output_dir.mkdir(parents=True, exist_ok=True)\n    purpose_prefix = purpose_prefix_from(params['questions_pathname'])\n    requested = int(params['workers'] or os.cpu_count() or 1)\n    workers = max(1, min(requested, len(libraries)))\n    loader = 'libyaml' if YAML_LOADER is not yaml.SafeLoader else 'pure-Python yaml'\n    logging.info(f'Consolidating {len(libraries)} libraries from {root} into {output_dir} ({workers} workers, {loader})')\n    started = time.time()\n    results: List[Dict] = []\n    if workers == 1:\n        for library in libraries:\n            results.append(consolidate_library(str(root), library, str(output_dir), purpose_prefix))\n            _log_library(results[-1])\n    else:\n        with ProcessPoolExecutor(max_workers=workers) as pool:\n            futures = {pool.submit(consolidate_library, str(root), library, str(output_dir), purpose_prefix): library for library in libraries}\n            for future in as_completed(futures):\n                try:\n                    stats = future.result()\n                except Exception as e:\n                    stats = {'library': futures[future], 'error': str(e), 'records': 0}\n                    logging.error(f\"{stats['library']}: FAILED - {e}\")\n                results.append(stats)\n                _log_library(stats)\n    results.sort(key=lambda s: s['library'])\n    totals = {key: sum((s.get(key, 0) for s in results)) for key in COUNTERS}\n    totals['failures'] = sum((len(s.get('failures', [])) for s in results))\n    totals['seconds'] = round(time.time() - started, 1)\n    manifest = {'root': str(root.resolve()), 'created': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'schema': 'consolidate_outputs v1', 'totals': totals, 'libraries': results}\n    (output_dir / 'manifest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding='utf-8')\n    recovered = totals['recovered_reanalyzed'] + totals['recovered_code_only']\n    logging.info(f\"Done: {totals['records']:,} records from {totals['files']:,} files in {len(results)} libraries, {totals['with_doc']:,} with documentation, {recovered:,} recovered from instruct, {totals['failures']} failures, {totals['output_bytes'] / 1000000000.0:.2f} GB written in {totals['seconds']}s. Manifest: {output_dir / 'manifest.json'}\")"
+        function_docstring: null
+        function_inputs: []
+        function_defaults: []
+        function_returns: []
+        function_calls:
+        - parse_args
+        - logging.getLogger().setLevel
+        - logging.getLogger
+        - Path
+        - root.is_dir
+        - logging.error
+        - sys.exit
+        - sorted
+        - root.iterdir
+        - d.is_dir
+        - name.strip
+        - params['libs'].split
+        - ''', ''.join'
+        - output_dir.mkdir
+        - purpose_prefix_from
+        - int
+        - os.cpu_count
+        - max
+        - min
+        - len
+        - logging.info
+        - time.time
+        - results.append
+        - consolidate_library
+        - str
+        - _log_library
+        - ProcessPoolExecutor
+        - pool.submit
+        - as_completed
+        - future.result
+        - results.sort
+        - sum
+        - s.get
+        - round
+        - root.resolve
+        - datetime.now(timezone.utc).isoformat
+        - datetime.now
+        - (output_dir / 'manifest.json').write_text
+        - json.dumps
+        function_call_inputs:
+            parse_args:
+            - sys.argv
+            logging.getLogger().setLevel:
+            - logging.WARNING
+            logging.getLogger: []
+            Path:
+            - params['root']
+            - params['output_dir']
+            root.is_dir: []
+            logging.error:
+            - 'f''Not a directory: {root}'''
+            - 'f"Not under {root}: {'', ''.join(missing)}"'
+            - f'No library directories under {root}'
+            - 'f"{stats[''library'']}: FAILED - {e}"'
+            sys.exit:
+            - '1'
+            sorted:
+            - (d.name for d in root.iterdir() if d.is_dir())
+            root.iterdir: []
+            d.is_dir: []
+            name.strip: []
+            params['libs'].split:
+            - ''','''
+            ''', ''.join':
+            - missing
+            output_dir.mkdir: []
+            purpose_prefix_from:
+            - params['questions_pathname']
+            int:
+            - params['workers'] or os.cpu_count() or 1
+            os.cpu_count: []
+            max:
+            - '1'
+            - min(requested, len(libraries))
+            min:
+            - requested
+            - len(libraries)
+            len:
+            - libraries
+            - s.get('failures', [])
+            - results
+            logging.info:
+            - f'Consolidating {len(libraries)} libraries from {root} into {output_dir} ({workers} workers, {loader})'
+            - 'f"Done: {totals[''records'']:,} records from {totals[''files'']:,} files in {len(results)} libraries, {totals[''with_doc'']:,} with documentation, {recovered:,} recovered from instruct, {totals[''failures'']} failures, {totals[''output_bytes''] / 1000000000.0:.2f} GB written in {totals[''seconds'']}s. Manifest: {output_dir / ''manifest.json''}"'
+            time.time: []
+            results.append:
+            - consolidate_library(str(root), library, str(output_dir), purpose_prefix)
+            - stats
+            consolidate_library:
+            - str(root)
+            - library
+            - str(output_dir)
+            - purpose_prefix
+            str:
+            - root
+            - output_dir
+            - e
+            - root.resolve()
+            _log_library:
+            - results[-1]
+            - stats
+            ProcessPoolExecutor: []
+            pool.submit:
+            - consolidate_library
+            - str(root)
+            - library
+            - str(output_dir)
+            - purpose_prefix
+            as_completed:
+            - futures
+            future.result: []
+            results.sort: []
+            sum:
+            - (s.get(key, 0) for s in results)
+            - (len(s.get('failures', [])) for s in results)
+            s.get:
+            - key
+            - '0'
+            - '''failures'''
+            - '[]'
+            round:
+            - time.time() - started
+            - '1'
+            root.resolve: []
+            datetime.now(timezone.utc).isoformat: []
+            datetime.now:
+            - timezone.utc
+            (output_dir / 'manifest.json').write_text:
+            - json.dumps(manifest, indent=2, ensure_ascii=False)
+            json.dumps:
+            - manifest
+        function_variables:
+        - future
+        - futures
+        - libraries
+        - library
+        - loader
+        - manifest
+        - missing
+        - output_dir
+        - params
+        - pool
+        - purpose_prefix
+        - recovered
+        - requested
+        - results
+        - root
+        - started
+        - stats
+        - totals
+        - wanted
+        - workers
+        function_decorators: []
+        function_annotations:
+        - List[Dict]
+        function_properties: []
+classes: {}

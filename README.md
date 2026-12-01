@@ -224,12 +224,13 @@ python -m pytest tests
 
 ## Documentation
 
-py2dataset documents itself:
+py2dataset documents itself. The `./example_datasets` directory holds its output run against its own three scripts with the WestLake-7B model, plus the summary diagrams rendered to PNG:
 
 ```bash
-python py2dataset.py --start . --use_llm --detailed --render
+python py2dataset.py --start . --output_dir ./example_datasets --use_llm --single_process --detailed
+python render_puml.py --start ./example_datasets --summary_only --format png
 ```
 
-The `./example_datasets` directory holds output from a run of this kind made before the 3.0 single-module rewrite, so it describes the older multi-file layout; regenerate it with the command above to refresh it.
+Open `example_datasets/py2dataset/py2dataset.py.entire_code_graph.html` for the interactive call graph, and `example_datasets/document_code.json` for the model-written documentation.
 
 For the current API, read `py2dataset.py` — every public function carries a docstring, and `py2dataset.summary.puml` is the structural map of the whole module.

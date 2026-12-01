@@ -1,0 +1,211 @@
+@startuml
+title consolidate_outputs.py (summary)
+skinparam shadowing false
+skinparam defaultFontName Consolas
+skinparam defaultFontSize 11
+skinparam ActivityBorderColor #495057
+skinparam ActivityDiamondBackgroundColor #FFF9DB
+skinparam PartitionBorderColor #868E96
+skinparam NoteBackgroundColor #FFFDF0
+skinparam NoteBorderColor #CED4DA
+start
+-- Imports and Globals --
+partition #F1F3F5 "Imports and Globals" {
+    :21 statements;
+}
+-- Module Body --
+partition #FFE8CC "Module Body" {
+    :1 statement | 1 branch;
+    -[#1971C2]-> calls;
+    :<b>main</b>(); <<#DBE4FF>>
+}
+-- Functions --
+partition #D0EBFF "function main()" {
+    :<b>def</b> main; <<#D0EBFF>>
+    :38 statements | 6 branches | 2 loops | 1 try block;
+    -[#1971C2]-> calls;
+    :<b>parse_args</b>(sys.argv); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>purpose_prefix_from</b>(params['questions_pathname']); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>consolidate_library</b>(str(root), library, str(output_dir), purpose_prefix); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>_log_library</b>(results[-1]); <<#DBE4FF>>
+}
+partition #D0EBFF "function parse_args(argv: List[str])" {
+    :<b>def</b> parse_args; <<#D0EBFF>>
+    note right
+      <b>args</b>: argv
+      <b>returns</b>: {name: ' '.join(value).strip(''') if isinstance(value, list) else value for n...
+    end note
+    :3 statements | 1 branch | 1 loop | 1 return;
+}
+partition #D0EBFF "function purpose_prefix_from(questions_pathname: str)" {
+    :<b>def</b> purpose_prefix_from; <<#D0EBFF>>
+    note right
+      <b>args</b>: questions_pathname
+      <b>returns</b>: str(question['text']).split('{filename}')[0], DEFAULT_PURPOSE_PREFIX
+    end note
+    :2 statements | 1 branch | 1 loop | 1 try block | 2 returns;
+}
+partition #D0EBFF "function consolidate_library(root: str, library: str, output_dir: str, purpos..." {
+    :<b>def</b> consolidate_library; <<#D0EBFF>>
+    note right
+      <b>args</b>: root, library, output_dir, purpose_prefix
+      <b>returns</b>: stats
+    end note
+    :35 statements | 3 branches | 1 loop | 1 try block | 1 return;
+    -[#1971C2]-> calls;
+    :<b>load_details</b>(details_path); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>read_instruct</b>(instruct_path); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>recover_from_instruct</b>(rows, purpose_prefix); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>find_doc</b>(file_info, rows, purpose_prefix); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>build_record</b>(library, rel_path, details, doc, source); <<#DBE4FF>>
+}
+partition #D0EBFF "function load_details(path: Path)" {
+    :<b>def</b> load_details; <<#D0EBFF>>
+    note right
+      <b>args</b>: path
+      <b>returns</b>: details
+    end note
+    :4 statements | 1 branch | 1 try block | 1 return | 1 raise;
+}
+partition #D0EBFF "function read_instruct(instruct_path: Path)" {
+    :<b>def</b> read_instruct; <<#D0EBFF>>
+    note right
+      <b>args</b>: instruct_path
+      <b>returns</b>: [], [row for row in rows if isinstance(row, dict)]
+    end note
+    :1 statement | 2 branches | 1 try block | 4 returns;
+}
+partition #D0EBFF "function recover_from_instruct(rows: List[Dict], purpose_prefix: str)" {
+    :<b>def</b> recover_from_instruct; <<#D0EBFF>>
+    note right
+      <b>args</b>: rows, purpose_prefix
+      <b>returns</b>: (None, ''), (details, source)
+    end note
+    :7 statements | 1 branch | 2 returns;
+    -[#1971C2]-> calls;
+    :<b>as_text</b>(row.get('input')); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>strip_fence</b>(longest); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>reanalyze</b>(code); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>find_doc</b>({}, rows, purpose_prefix); <<#DBE4FF>>
+}
+partition #D0EBFF "function as_text(value: Any)" {
+    :<b>def</b> as_text; <<#D0EBFF>>
+    note right
+      <b>args</b>: value
+      <b>returns</b>: value if isinstance(value, str) else '' if value is None else str(value)
+    end note
+    :1 return;
+}
+partition #D0EBFF "function strip_fence(text: str)" {
+    :<b>def</b> strip_fence; <<#D0EBFF>>
+    note right
+      <b>args</b>: text
+      <b>returns</b>: text
+    end note
+    :4 statements | 2 branches | 1 return;
+}
+partition #D0EBFF "function reanalyze(code: str)" {
+    :<b>def</b> reanalyze; <<#D0EBFF>>
+    note right
+      <b>args</b>: code
+      <b>returns</b>: None, {'file_info': {'file_dependencies': visitor.file_info['file_dependencie...
+    end note
+    :5 statements | 1 branch | 1 try block | 3 returns;
+    -[#1971C2]-> calls;
+    :<b>_analyzer</b>(); <<#DBE4FF>>
+}
+partition #D0EBFF "function _analyzer()" {
+    :<b>def</b> _analyzer; <<#D0EBFF>>
+    note right
+      <b>returns</b>: _ANALYZER or None
+    end note
+    :5 statements | 1 branch | 1 try block | 1 return;
+}
+partition #D0EBFF "function find_doc(file_info: Dict, rows: List[Dict], purpose_prefix: str)" {
+    :<b>def</b> find_doc; <<#D0EBFF>>
+    note right
+      <b>args</b>: file_info, rows, purpose_prefix
+      <b>returns</b>: doc.strip(), as_text(row.get('output')).strip(), ''
+    end note
+    :1 statement | 2 branches | 1 loop | 3 returns;
+    -[#1971C2]-> calls;
+    :<b>as_text</b>(row.get('instruction')); <<#DBE4FF>>
+}
+partition #D0EBFF "function build_record(library: str, rel_path: str, details: Dict, doc: str, s..." {
+    :<b>def</b> build_record; <<#D0EBFF>>
+    note right
+      <b>args</b>: library, rel_path, details, doc, source
+      <b>returns</b>: {'library': library, 'path': rel_path, 'sha1': hashlib.sha1(code.encode('utf-...
+    end note
+    :3 statements | 1 return;
+    -[#1971C2]-> calls;
+    :<b>as_text</b>(file_info.get('file_code')); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>as_list</b>(file_info.get('file_dependencies')); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>member_record</b>(name, 'function', info); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>class_record</b>(name, info); <<#DBE4FF>>
+}
+partition #D0EBFF "function as_list(value: Any)" {
+    :<b>def</b> as_list; <<#D0EBFF>>
+    note right
+      <b>args</b>: value
+      <b>returns</b>: [], list(value), list(parsed), [text] if text else [], [value]
+    end note
+    :3 statements | 5 branches | 1 try block | 5 returns;
+}
+partition #D0EBFF "function member_record(name: str, prefix: str, info: Dict)" {
+    :<b>def</b> member_record; <<#D0EBFF>>
+    note right
+      <b>args</b>: name, prefix, info
+      <b>returns</b>: record
+    end note
+    :5 statements | 1 branch | 1 loop | 1 return;
+    -[#1971C2]-> calls;
+    :<b>as_dict</b>(value); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>as_text</b>(value); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>as_list</b>(value); <<#DBE4FF>>
+}
+partition #D0EBFF "function as_dict(value: Any)" {
+    :<b>def</b> as_dict; <<#D0EBFF>>
+    note right
+      <b>args</b>: value
+      <b>returns</b>: value, parsed, {}
+    end note
+    :2 statements | 3 branches | 1 try block | 3 returns;
+}
+partition #D0EBFF "function class_record(name: str, info: Dict)" {
+    :<b>def</b> class_record; <<#D0EBFF>>
+    note right
+      <b>args</b>: name, info
+      <b>returns</b>: record
+    end note
+    :5 statements | 1 loop | 1 return;
+    -[#1971C2]-> calls;
+    :<b>member_record</b>(name, 'class', info); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>as_list</b>(info.get('class_inheritance')); <<#DBE4FF>>
+}
+partition #D0EBFF "function _log_library(stats: Dict)" {
+    :<b>def</b> _log_library; <<#D0EBFF>>
+    note right
+      <b>args</b>: stats
+      <b>returns</b>: None
+    end note
+    :2 statements | 1 branch | 1 return;
+}
+stop
+@enduml

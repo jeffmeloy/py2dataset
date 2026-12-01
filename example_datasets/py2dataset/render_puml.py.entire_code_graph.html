@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>render_puml.py call graph</title>
+<style>
+:root {
+  --bg: #ffffff; --fg: #212529; --muted: #6c757d; --line: #dee2e6; --panel: #f8f9fa;
+  --edge: #adb5bd; --calls: #e8590c; --callers: #1971c2; --match: #f08c00;
+  --function: #d0ebff; --method: #d3f9d8; --class: #fff3bf; --external: #e9ecef;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171a; --fg: #e9ecef; --muted: #909aa3; --line: #343a40; --panel: #1d2024;
+    --edge: #495057; --calls: #ff922b; --callers: #4dabf7; --match: #fcc419;
+    --function: #1b4265; --method: #1e4d2e; --class: #5f4b10; --external: #2b3035;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex; flex-direction: column; background: var(--bg); color: var(--fg);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+header {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+  padding: 8px 16px; border-bottom: 1px solid var(--line);
+}
+header h1 { font-size: 15px; margin: 0 8px 0 0; }
+header input[type=search] {
+  width: 220px; padding: 5px 8px; font: inherit; color: var(--fg);
+  background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+}
+header label { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+button {
+  font: inherit; color: var(--fg); background: var(--panel);
+  border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer;
+}
+button:hover { border-color: var(--muted); }
+.legend { display: flex; gap: 12px; margin-left: auto; color: var(--muted); font-size: 12px; }
+.legend i {
+  display: inline-block; width: 11px; height: 11px; border-radius: 3px;
+  border: 1px solid var(--muted); margin-right: 4px; vertical-align: -1px;
+}
+main { flex: 1; display: flex; min-height: 0; }
+svg { flex: 1; min-width: 0; cursor: grab; touch-action: none; }
+svg.dragging { cursor: grabbing; }
+aside {
+  width: 380px; max-width: 45%; overflow: auto; padding: 14px 16px;
+  border-left: 1px solid var(--line); background: var(--panel);
+}
+@media (max-width: 760px) {
+  main { flex-direction: column; }
+  aside { width: auto; max-width: none; height: 45%; border-left: 0; border-top: 1px solid var(--line); }
+  .legend { margin-left: 0; }
+}
+aside h2 { font: 600 14px ui-monospace, Consolas, monospace; margin: 0 0 6px; overflow-wrap: anywhere; }
+aside h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 16px 0 4px; }
+aside p { margin: 4px 0; overflow-wrap: anywhere; }
+aside .doc { white-space: pre-wrap; }
+aside pre {
+  margin: 0; padding: 10px; overflow: auto; background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; font: 12px/1.45 ui-monospace, Consolas, monospace;
+}
+aside ul { list-style: none; margin: 0; padding: 0; }
+aside li { margin: 2px 0; overflow-wrap: anywhere; font: 12px ui-monospace, Consolas, monospace; }
+aside li button { font: inherit; padding: 1px 7px; margin-right: 4px; }
+.badge { display: inline-block; padding: 0 7px; border-radius: 10px; font-size: 12px; border: 1px solid var(--line); }
+.muted { color: var(--muted); }
+
+.node rect { stroke: var(--muted); stroke-width: 1; }
+.node text { font: 11px ui-monospace, Consolas, monospace; fill: var(--fg); pointer-events: none; }
+.node { cursor: pointer; }
+.node.function rect { fill: var(--function); }
+.node.method rect { fill: var(--method); }
+.node.class rect { fill: var(--class); }
+.node.external rect { fill: var(--external); stroke-dasharray: 3 2; }
+.node.match rect { stroke: var(--match); stroke-width: 2.5; }
+.node.selected rect { stroke: var(--fg); stroke-width: 2.5; }
+.node.dim { opacity: .22; }
+.edge { fill: none; stroke: var(--edge); stroke-width: 1; }
+.edge.dim { opacity: .12; }
+.edge.calls { stroke: var(--calls); stroke-width: 1.8; }
+.edge.callers { stroke: var(--callers); stroke-width: 1.8; }
+</style>
+</head>
+<body>
+<header>
+  <h1>render_puml.py</h1>
+  <input id="search" type="search" placeholder="Find a function, class or call" aria-label="Find a node">
+  <label><input id="external" type="checkbox"> External calls</label>
+  <label><input id="isolate" type="checkbox"> Only the selection and its neighbours</label>
+  <button id="fit" type="button">Fit to window</button>
+  <div class="legend">
+    <span><i style="background:var(--function)"></i>function</span>
+    <span><i style="background:var(--method)"></i>method</span>
+    <span><i style="background:var(--class)"></i>class</span>
+    <span><i style="background:var(--external)"></i>external</span>
+  </div>
+</header>
+<main>
+  <svg id="graph" role="img" aria-label="Call graph">
+    <defs>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/>
+      </marker>
+    </defs>
+    <g id="view"><g id="edges"></g><g id="nodes"></g></g>
+  </svg>
+  <aside id="panel"></aside>
+</main>
+<script>
+// Written by py2dataset: {nodes: [{id, kind, depth, inputs, returns, bases, doc, code}],
+//                         edges: [{source, target, args}]}
+const DATA = {"nodes": [{"id": "find_java", "kind": "function", "depth": 1, "inputs": ["explicit"], "returns": ["explicit if Path(explicit).is_file() else None", "on_path", "str(bundled[0]) if bundled else None"], "bases": [], "doc": "Locate a java executable: explicit path, then PATH, then bundled JRE.", "code": "def find_java(explicit: str='') -> Optional[str]:\n    \"\"\"Locate a java executable: explicit path, then PATH, then bundled JRE.\"\"\"\n    if explicit:\n        return explicit if Path(explicit).is_file() else None\n    on_path = shutil.which('java')\n    if on_path:\n        return on_path\n    bundled = sorted(DEFAULT_TOOLS.glob('*/bin/java.exe')) + sorted(DEFAULT_TOOLS.glob('*/bin/java'))\n    return str(bundled[0]) if bundled else None"}, {"id": "collect_puml", "kind": "function", "depth": 1, "inputs": ["start", "summary_only", "full_only"], "returns": ["files"], "bases": [], "doc": "Find .puml files under `start`, honouring the summary/full filters.", "code": "def collect_puml(start: Path, summary_only: bool, full_only: bool) -> List[Path]:\n    \"\"\"Find .puml files under `start`, honouring the summary/full filters.\"\"\"\n    files = []\n    for path in sorted(start.rglob('*.puml')):\n        is_summary = path.name.endswith('.summary.puml')\n        if summary_only and (not is_summary):\n            continue\n        if full_only and is_summary:\n            continue\n        files.append(path)\n    return files"}, {"id": "_mtime", "kind": "function", "depth": 2, "inputs": ["path"], "returns": ["path.stat().st_mtime_ns if path.exists() else None"], "bases": [], "doc": "Modification time of `path` in nanoseconds, or None if it is absent.", "code": "def _mtime(path: Path) -> Optional[int]:\n    \"\"\"Modification time of `path` in nanoseconds, or None if it is absent.\"\"\"\n    return path.stat().st_mtime_ns if path.exists() else None"}, {"id": "render", "kind": "function", "depth": 1, "inputs": ["files", "java", "jar", "fmt", "limit"], "returns": ["stats"], "bases": [], "doc": "Render `files` in batches; returns {'ok': n, 'failed': n}.", "code": "def render(files: List[Path], java: str, jar: str, fmt: str, limit: int) -> Dict[str, int]:\n    \"\"\"Render `files` in batches; returns {'ok': n, 'failed': n}.\"\"\"\n    stats = {'ok': 0, 'failed': 0}\n    for index in range(0, len(files), BATCH_SIZE):\n        batch = files[index:index + BATCH_SIZE]\n        command = [java, f'-DPLANTUML_LIMIT_SIZE={limit}', '-Xmx2g', '-jar', jar, f'-t{fmt}', *[str(path) for path in batch]]\n        logging.info(f'Rendering {index + 1}-{index + len(batch)} of {len(files)} to {fmt}')\n        outputs = [path.with_suffix(f'.{fmt}') for path in batch]\n        before = [_mtime(output) for output in outputs]\n        result = subprocess.run(command, capture_output=True, text=True)\n        if result.returncode != 0:\n            message = (result.stdout + result.stderr).strip()\n            if message:\n                logging.warning(message[:2000])\n        for path, output, old_mtime in zip(batch, outputs, before):\n            if _mtime(output) not in (None, old_mtime):\n                stats['ok'] += 1\n            else:\n                stats['failed'] += 1\n                logging.warning(f'No output produced for {path}')\n    return stats"}, {"id": "parse_args", "kind": "function", "depth": 1, "inputs": ["argv"], "returns": ["{name: ' '.join(value).strip('\"') if isinstance(value, list) else value for name, value in vars(parser.parse_args(argv[1:])).items()}"], "bases": [], "doc": "Parse CLI arguments. A path may span several words (unquoted spaces).", "code": "def parse_args(argv: List[str]) -> Dict:\n    \"\"\"Parse CLI arguments. A path may span several words (unquoted spaces).\"\"\"\n    parser = argparse.ArgumentParser(description=\"Render py2dataset's .puml diagrams to PNG or SVG.\", allow_abbrev=False)\n    for name, default, help_text in CLI_OPTIONS:\n        if isinstance(default, bool):\n            parser.add_argument(f'--{name}', action='store_true', help=help_text)\n        else:\n            parser.add_argument(f'--{name}', nargs='+', default=[default], metavar='VALUE', help=f'{help_text} Default: {default}' if default else help_text)\n    return {name: ' '.join(value).strip('\"') if isinstance(value, list) else value for name, value in vars(parser.parse_args(argv[1:])).items()}"}, {"id": "main", "kind": "function", "depth": 0, "inputs": [], "returns": [], "bases": [], "doc": "", "code": "def main() -> None:\n    params = parse_args(sys.argv)\n    if params['quiet']:\n        logging.getLogger().setLevel(logging.WARNING)\n    fmt = params['format'].lower().lstrip('.')\n    if fmt not in ('png', 'svg'):\n        logging.error(f'--format must be png or svg, got: {fmt}')\n        sys.exit(1)\n    java = find_java(params['java'])\n    if not java:\n        logging.error(f'No java found. Install a JRE, or pass --java <path>.\\n  Portable option: unzip Temurin from https://adoptium.net into {DEFAULT_TOOLS}')\n        sys.exit(1)\n    jar = params['jar']\n    if not Path(jar).is_file():\n        logging.error(f'plantuml.jar not found at: {jar}\\n  Download it from https://github.com/plantuml/plantuml/releases or pass --jar <path>.')\n        sys.exit(1)\n    start = Path(params['start'])\n    if not start.is_dir():\n        logging.error(f'Not a directory: {start}')\n        sys.exit(1)\n    files = collect_puml(start, params['summary_only'], params['full_only'])\n    if not files:\n        logging.warning(f'No .puml files found under {start}')\n        sys.exit(0)\n    logging.info(f'java: {java}')\n    logging.info(f'jar:  {jar}')\n    stats = render(files, java, jar, fmt, int(params['limit']))\n    logging.info(f\"Rendered {stats['ok']} diagrams ({stats['failed']} failed) to {fmt}\")\n    sys.exit(1 if stats['failed'] else 0)"}, {"id": "Path(explicit).is_file", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "Path", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "shutil.which", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "sorted", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "DEFAULT_TOOLS.glob", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "str", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "start.rglob", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "path.name.endswith", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "files.append", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "path.exists", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "path.stat", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "range", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "len", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "logging.info", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "path.with_suffix", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "subprocess.run", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "(result.stdout + result.stderr).strip", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "logging.warning", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "zip", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "argparse.ArgumentParser", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "isinstance", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "parser.add_argument", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "' '.join(value).strip", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "' '.join", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "vars(parser.parse_args(argv[1:])).items", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "vars", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "parser.parse_args", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "logging.getLogger().setLevel", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "logging.getLogger", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "params['format'].lower().lstrip", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "params['format'].lower", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "logging.error", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "sys.exit", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "Path(jar).is_file", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "start.is_dir", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "int", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}], "edges": [{"source": "find_java", "target": "Path(explicit).is_file", "args": []}, {"source": "find_java", "target": "Path", "args": ["explicit"]}, {"source": "find_java", "target": "shutil.which", "args": ["'java'"]}, {"source": "find_java", "target": "sorted", "args": ["DEFAULT_TOOLS.glob('*/bin/java.exe')", "DEFAULT_TOOLS.glob('*/bin/java')"]}, {"source": "find_java", "target": "DEFAULT_TOOLS.glob", "args": ["'*/bin/java.exe'", "'*/bin/java'"]}, {"source": "find_java", "target": "str", "args": ["bundled[0]"]}, {"source": "collect_puml", "target": "sorted", "args": ["start.rglob('*.puml')"]}, {"source": "collect_puml", "target": "start.rglob", "args": ["'*.puml'"]}, {"source": "collect_puml", "target": "path.name.endswith", "args": ["'.summary.puml'"]}, {"source": "collect_puml", "target": "files.append", "args": ["path"]}, {"source": "_mtime", "target": "path.exists", "args": []}, {"source": "_mtime", "target": "path.stat", "args": []}, {"source": "render", "target": "range", "args": ["0", "len(files)", "BATCH_SIZE"]}, {"source": "render", "target": "len", "args": ["files", "batch"]}, {"source": "render", "target": "str", "args": ["path"]}, {"source": "render", "target": "logging.info", "args": ["f'Rendering {index + 1}-{index + len(batch)} of {len(files)} to {fmt}'"]}, {"source": "render", "target": "path.with_suffix", "args": ["f'.{fmt}'"]}, {"source": "render", "target": "_mtime", "args": ["output"]}, {"source": "render", "target": "subprocess.run", "args": ["command"]}, {"source": "render", "target": "(result.stdout + result.stderr).strip", "args": []}, {"source": "render", "target": "logging.warning", "args": ["message[:2000]", "f'No output produced for {path}'"]}, {"source": "render", "target": "zip", "args": ["batch", "outputs", "before"]}, {"source": "parse_args", "target": "argparse.ArgumentParser", "args": []}, {"source": "parse_args", "target": "isinstance", "args": ["default", "bool", "value", "list"]}, {"source": "parse_args", "target": "parser.add_argument", "args": ["f'--{name}'"]}, {"source": "parse_args", "target": "' '.join(value).strip", "args": ["'\"'"]}, {"source": "parse_args", "target": "' '.join", "args": ["value"]}, {"source": "parse_args", "target": "vars(parser.parse_args(argv[1:])).items", "args": []}, {"source": "parse_args", "target": "vars", "args": ["parser.parse_args(argv[1:])"]}, {"source": "parse_args", "target": "parser.parse_args", "args": ["argv[1:]"]}, {"source": "main", "target": "parse_args", "args": ["sys.argv"]}, {"source": "main", "target": "logging.getLogger().setLevel", "args": ["logging.WARNING"]}, {"source": "main", "target": "logging.getLogger", "args": []}, {"source": "main", "target": "params['format'].lower().lstrip", "args": ["'.'"]}, {"source": "main", "target": "params['format'].lower", "args": []}, {"source": "main", "target": "logging.error", "args": ["f'--format must be png or svg, got: {fmt}'", "f'No java found. Install a JRE, or pass --java <path>.\\n  Portable option: unzip Temurin from https://adoptium.net into {DEFAULT_TOOLS}'", "f'plantuml.jar not found at: {jar}\\n  Download it from https://github.com/plantuml/plantuml/releases or pass --jar <path>.'", "f'Not a directory: {start}'"]}, {"source": "main", "target": "sys.exit", "args": ["1", "0", "1 if stats['failed'] else 0"]}, {"source": "main", "target": "find_java", "args": ["params['java']"]}, {"source": "main", "target": "Path(jar).is_file", "args": []}, {"source": "main", "target": "Path", "args": ["jar", "params['start']"]}, {"source": "main", "target": "start.is_dir", "args": []}, {"source": "main", "target": "collect_puml", "args": ["start", "params['summary_only']", "params['full_only']"]}, {"source": "main", "target": "logging.warning", "args": ["f'No .puml files found under {start}'"]}, {"source": "main", "target": "logging.info", "args": ["f'java: {java}'", "f'jar:  {jar}'", "f\"Rendered {stats['ok']} diagrams ({stats['failed']} failed) to {fmt}\""]}, {"source": "main", "target": "render", "args": ["files", "java", "jar", "fmt", "int(params['limit'])"]}, {"source": "main", "target": "int", "args": ["params['limit']"]}]};
+
+const SVG = "http://www.w3.org/2000/svg";
+const CHAR = 6.7, PAD = 8, HEIGHT = 18, ROW = 26, GAP = 90;
+const byId = new Map(DATA.nodes.map(node => [node.id, node]));
+const calls = new Map(DATA.nodes.map(node => [node.id, []]));
+const callers = new Map(DATA.nodes.map(node => [node.id, []]));
+for (const edge of DATA.edges) {
+  calls.get(edge.source).push(edge);
+  callers.get(edge.target).push(edge);
+}
+
+const svg = document.getElementById("graph");
+const view = document.getElementById("view");
+const edgeLayer = document.getElementById("edges");
+const nodeLayer = document.getElementById("nodes");
+const panel = document.getElementById("panel");
+const state = { selected: null, external: false, isolate: false, query: "", x: 20, y: 20, k: 1 };
+let positions = new Map();
+
+function el(tag, attrs = {}, text) {
+  const node = document.createElementNS(SVG, tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function html(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function neighbours(id) {
+  const ids = new Set([id]);
+  calls.get(id).forEach(edge => ids.add(edge.target));
+  callers.get(id).forEach(edge => ids.add(edge.source));
+  return ids;
+}
+
+function visibleNodes() {
+  let nodes = DATA.nodes.filter(node => state.external || node.kind !== "external");
+  if (state.isolate && state.selected) {
+    const keep = neighbours(state.selected);
+    nodes = nodes.filter(node => keep.has(node.id));
+  }
+  return nodes;
+}
+
+// One column per call depth, callers to the left of what they call. Within a
+// column, nodes sit near the average row of their callers to shorten edges.
+function layout(nodes) {
+  const depths = [...new Set(nodes.map(node => node.depth))].sort((a, b) => a - b);
+  const columns = depths.map(depth => nodes.filter(node => node.depth === depth));
+  const tallest = Math.max(1, ...columns.map(column => column.length));
+  const placed = new Map();
+  let x = 0;
+  for (const column of columns) {
+    const rank = node => {
+      const rows = callers.get(node.id).map(edge => placed.get(edge.source)).filter(Boolean).map(p => p.y);
+      return rows.length ? rows.reduce((sum, y) => sum + y, 0) / rows.length : Infinity;
+    };
+    const ordered = column.map((node, index) => [rank(node), index, node])
+      .sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+    const width = Math.max(...column.map(node => node.id.length)) * CHAR + 2 * PAD;
+    const top = (tallest - column.length) * ROW / 2;
+    ordered.forEach(([, , node], row) => placed.set(node.id, { x, y: top + row * ROW, w: width }));
+    x += width + GAP;
+  }
+  return placed;
+}
+
+function edgePath(from, to) {
+  const x1 = from.x + from.w, y1 = from.y + HEIGHT / 2;
+  const x2 = to.x, y2 = to.y + HEIGHT / 2;
+  const bend = Math.max(40, Math.abs(x2 - x1) / 2);
+  return `M${x1},${y1} C${x1 + bend},${y1} ${x2 - bend},${y2} ${x2},${y2}`;
+}
+
+function draw() {
+  positions = layout(visibleNodes());
+  edgeLayer.replaceChildren();
+  nodeLayer.replaceChildren();
+  const near = state.selected ? neighbours(state.selected) : null;
+  const query = state.query.toLowerCase();
+
+  for (const edge of DATA.edges) {
+    const from = positions.get(edge.source), to = positions.get(edge.target);
+    if (!from || !to || edge.source === edge.target) continue;
+    let cls = "edge";
+    if (edge.source === state.selected) cls += " calls";
+    else if (edge.target === state.selected) cls += " callers";
+    else if (state.selected || query) cls += " dim";
+    edgeLayer.append(el("path", { class: cls, d: edgePath(from, to), "marker-end": "url(#arrow)" }));
+  }
+  for (const [id, p] of positions) {
+    const node = byId.get(id);
+    const matches = query && id.toLowerCase().includes(query);
+    let cls = `node ${node.kind}`;
+    if (id === state.selected) cls += " selected";
+    if (matches) cls += " match";
+    if ((near && !near.has(id)) || (query && !matches && !(near && near.has(id)))) cls += " dim";
+    const group = el("g", { class: cls, transform: `translate(${p.x},${p.y})`, tabindex: 0 });
+    group.append(el("rect", { width: p.w, height: HEIGHT, rx: 4 }), el("text", { x: PAD, y: 13 }, id));
+    group.append(el("title", {}, `${node.kind} ${id}`));
+    group.addEventListener("click", event => { event.stopPropagation(); select(id === state.selected ? null : id); });
+    group.addEventListener("keydown", event => { if (event.key === "Enter") select(id); });
+    nodeLayer.append(group);
+  }
+  applyView();
+}
+
+function applyView() {
+  view.setAttribute("transform", `translate(${state.x},${state.y}) scale(${state.k})`);
+}
+
+// Scale the graph to the window. `minScale` keeps labels readable on first
+// load: a wide graph then starts at its entry points and is panned, not shrunk.
+function fit(minScale = 0.05) {
+  if (!positions.size) return;
+  const all = [...positions.values()];
+  const width = Math.max(...all.map(p => p.x + p.w)), height = Math.max(...all.map(p => p.y + HEIGHT));
+  const box = svg.getBoundingClientRect();
+  state.k = Math.min(1.5, (box.width - 40) / width, (box.height - 40) / height);
+  state.k = Math.max(state.k, minScale);
+  state.x = Math.max(20, (box.width - width * state.k) / 2);
+  state.y = (box.height - height * state.k) / 2;
+  applyView();
+}
+
+function centreOn(id) {
+  const p = positions.get(id);
+  if (!p) return;
+  const box = svg.getBoundingClientRect();
+  state.k = Math.max(state.k, 0.8);
+  state.x = box.width / 2 - (p.x + p.w / 2) * state.k;
+  state.y = box.height / 2 - (p.y + HEIGHT / 2) * state.k;
+  applyView();
+}
+
+function select(id, centre = false) {
+  state.selected = id;
+  if (id && byId.get(id).kind === "external" && !state.external) {
+    state.external = true;
+    document.getElementById("external").checked = true;
+  }
+  draw();
+  if (state.isolate) fit(0.75);
+  else if (centre && id) centreOn(id);
+  showPanel();
+}
+
+function linkList(title, edges, pick) {
+  const fragment = document.createDocumentFragment();
+  const unique = new Map(edges.map(edge => [pick(edge), edge]));
+  fragment.append(html("h3", `${title} (${unique.size})`));
+  if (!unique.size) { fragment.append(html("p", "none", "muted")); return fragment; }
+  const list = html("ul");
+  for (const [id, edge] of unique) {
+    const item = html("li");
+    const button = html("button", id);
+    button.type = "button";
+    button.addEventListener("click", () => select(id, true));
+    item.append(button);
+    if (title === "Calls" && edge.args.length) item.append(`(${edge.args.join(", ")})`);
+    list.append(item);
+  }
+  fragment.append(list);
+  return fragment;
+}
+
+function showPanel() {
+  panel.replaceChildren();
+  const node = byId.get(state.selected);
+  if (!node) {
+    const count = kind => DATA.nodes.filter(n => n.kind === kind).length;
+    panel.append(
+      html("h2", document.title),
+      html("p", `${count("function")} functions, ${count("method")} methods, ${count("class")} classes, `
+        + `${count("external")} external calls, ${DATA.edges.length} call edges.`),
+      html("p", "Callers are to the left of what they call. Click a node to see what it calls, "
+        + "what calls it, and its source. Drag to pan, scroll to zoom.", "muted"));
+    return;
+  }
+  panel.append(html("h2", node.id), html("span", node.kind, "badge"));
+  if (calls.get(node.id).some(edge => edge.target === node.id)) panel.append(" ", html("span", "recursive", "badge"));
+  for (const [title, values] of [["Inputs", node.inputs], ["Returns", node.returns], ["Inherits", node.bases]]) {
+    if (values.length) panel.append(html("h3", title), html("p", values.join(", ")));
+  }
+  if (node.doc) panel.append(html("h3", "Docstring"), html("p", node.doc, "doc"));
+  panel.append(linkList("Calls", calls.get(node.id), edge => edge.target));
+  panel.append(linkList("Called by", callers.get(node.id), edge => edge.source));
+  if (node.code) panel.append(html("h3", "Source"), html("pre", node.code));
+}
+
+// --- controls ---
+document.getElementById("search").addEventListener("input", event => { state.query = event.target.value.trim(); draw(); });
+document.getElementById("external").addEventListener("change", event => { state.external = event.target.checked; draw(); fit(0.75); });
+document.getElementById("isolate").addEventListener("change", event => { state.isolate = event.target.checked; draw(); fit(0.75); });
+document.getElementById("fit").addEventListener("click", () => fit());
+
+let drag = null;
+svg.addEventListener("pointerdown", event => {
+  drag = { x: event.clientX, y: event.clientY, moved: false };
+});
+svg.addEventListener("pointermove", event => {
+  if (!drag) return;
+  const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+  if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+  drag.moved = true;
+  svg.classList.add("dragging");
+  state.x += dx; state.y += dy;
+  drag.x = event.clientX; drag.y = event.clientY;
+  applyView();
+});
+window.addEventListener("pointerup", () => { svg.classList.remove("dragging"); setTimeout(() => { drag = null; }, 0); });
+svg.addEventListener("click", () => { if (!drag || !drag.moved) select(null); });
+svg.addEventListener("wheel", event => {
+  event.preventDefault();
+  const box = svg.getBoundingClientRect();
+  const px = event.clientX - box.left, py = event.clientY - box.top;
+  const k = Math.min(4, Math.max(0.05, state.k * Math.exp(-event.deltaY * 0.0015)));
+  state.x = px - (px - state.x) * (k / state.k);
+  state.y = py - (py - state.y) * (k / state.k);
+  state.k = k;
+  applyView();
+}, { passive: false });
+
+draw();
+fit(0.75);
+showPanel();
+</script>
+</body>
+</html>

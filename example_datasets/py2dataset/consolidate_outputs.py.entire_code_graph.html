@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>consolidate_outputs.py call graph</title>
+<style>
+:root {
+  --bg: #ffffff; --fg: #212529; --muted: #6c757d; --line: #dee2e6; --panel: #f8f9fa;
+  --edge: #adb5bd; --calls: #e8590c; --callers: #1971c2; --match: #f08c00;
+  --function: #d0ebff; --method: #d3f9d8; --class: #fff3bf; --external: #e9ecef;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #15171a; --fg: #e9ecef; --muted: #909aa3; --line: #343a40; --panel: #1d2024;
+    --edge: #495057; --calls: #ff922b; --callers: #4dabf7; --match: #fcc419;
+    --function: #1b4265; --method: #1e4d2e; --class: #5f4b10; --external: #2b3035;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex; flex-direction: column; background: var(--bg); color: var(--fg);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+header {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+  padding: 8px 16px; border-bottom: 1px solid var(--line);
+}
+header h1 { font-size: 15px; margin: 0 8px 0 0; }
+header input[type=search] {
+  width: 220px; padding: 5px 8px; font: inherit; color: var(--fg);
+  background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+}
+header label { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+button {
+  font: inherit; color: var(--fg); background: var(--panel);
+  border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer;
+}
+button:hover { border-color: var(--muted); }
+.legend { display: flex; gap: 12px; margin-left: auto; color: var(--muted); font-size: 12px; }
+.legend i {
+  display: inline-block; width: 11px; height: 11px; border-radius: 3px;
+  border: 1px solid var(--muted); margin-right: 4px; vertical-align: -1px;
+}
+main { flex: 1; display: flex; min-height: 0; }
+svg { flex: 1; min-width: 0; cursor: grab; touch-action: none; }
+svg.dragging { cursor: grabbing; }
+aside {
+  width: 380px; max-width: 45%; overflow: auto; padding: 14px 16px;
+  border-left: 1px solid var(--line); background: var(--panel);
+}
+@media (max-width: 760px) {
+  main { flex-direction: column; }
+  aside { width: auto; max-width: none; height: 45%; border-left: 0; border-top: 1px solid var(--line); }
+  .legend { margin-left: 0; }
+}
+aside h2 { font: 600 14px ui-monospace, Consolas, monospace; margin: 0 0 6px; overflow-wrap: anywhere; }
+aside h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 16px 0 4px; }
+aside p { margin: 4px 0; overflow-wrap: anywhere; }
+aside .doc { white-space: pre-wrap; }
+aside pre {
+  margin: 0; padding: 10px; overflow: auto; background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; font: 12px/1.45 ui-monospace, Consolas, monospace;
+}
+aside ul { list-style: none; margin: 0; padding: 0; }
+aside li { margin: 2px 0; overflow-wrap: anywhere; font: 12px ui-monospace, Consolas, monospace; }
+aside li button { font: inherit; padding: 1px 7px; margin-right: 4px; }
+.badge { display: inline-block; padding: 0 7px; border-radius: 10px; font-size: 12px; border: 1px solid var(--line); }
+.muted { color: var(--muted); }
+
+.node rect { stroke: var(--muted); stroke-width: 1; }
+.node text { font: 11px ui-monospace, Consolas, monospace; fill: var(--fg); pointer-events: none; }
+.node { cursor: pointer; }
+.node.function rect { fill: var(--function); }
+.node.method rect { fill: var(--method); }
+.node.class rect { fill: var(--class); }
+.node.external rect { fill: var(--external); stroke-dasharray: 3 2; }
+.node.match rect { stroke: var(--match); stroke-width: 2.5; }
+.node.selected rect { stroke: var(--fg); stroke-width: 2.5; }
+.node.dim { opacity: .22; }
+.edge { fill: none; stroke: var(--edge); stroke-width: 1; }
+.edge.dim { opacity: .12; }
+.edge.calls { stroke: var(--calls); stroke-width: 1.8; }
+.edge.callers { stroke: var(--callers); stroke-width: 1.8; }
+</style>
+</head>
+<body>
+<header>
+  <h1>consolidate_outputs.py</h1>
+  <input id="search" type="search" placeholder="Find a function, class or call" aria-label="Find a node">
+  <label><input id="external" type="checkbox"> External calls</label>
+  <label><input id="isolate" type="checkbox"> Only the selection and its neighbours</label>
+  <button id="fit" type="button">Fit to window</button>
+  <div class="legend">
+    <span><i style="background:var(--function)"></i>function</span>
+    <span><i style="background:var(--method)"></i>method</span>
+    <span><i style="background:var(--class)"></i>class</span>
+    <span><i style="background:var(--external)"></i>external</span>
+  </div>
+</header>
+<main>
+  <svg id="graph" role="img" aria-label="Call graph">
+    <defs>
+      <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="context-stroke"/>
+      </marker>
+    </defs>
+    <g id="view"><g id="edges"></g><g id="nodes"></g></g>
+  </svg>
+  <aside id="panel"></aside>
+</main>
+<script>
+// Written by py2dataset: {nodes: [{id, kind, depth, inputs, returns, bases, doc, code}],
+//                         edges: [{source, target, args}]}
+const DATA = {"nodes": [{"id": "as_list", "kind": "function", "depth": 5, "inputs": ["value"], "returns": ["[]", "list(value)", "list(parsed)", "[text] if text else []", "[value]"], "bases": [], "doc": "Return `value` as a list, parsing the repr strings older outputs stored.", "code": "def as_list(value: Any) -> List:\n    \"\"\"Return `value` as a list, parsing the repr strings older outputs stored.\"\"\"\n    if value is None:\n        return []\n    if isinstance(value, (list, tuple)):\n        return list(value)\n    if isinstance(value, str):\n        text = value.strip()\n        if text.startswith('[') and text.endswith(']'):\n            try:\n                parsed = ast.literal_eval(text)\n                if isinstance(parsed, (list, tuple)):\n                    return list(parsed)\n            except (ValueError, SyntaxError):\n                pass\n        return [text] if text else []\n    return [value]"}, {"id": "as_dict", "kind": "function", "depth": 5, "inputs": ["value"], "returns": ["value", "parsed", "{}"], "bases": [], "doc": "Return `value` as a dict, parsing the repr strings older outputs stored.", "code": "def as_dict(value: Any) -> Dict:\n    \"\"\"Return `value` as a dict, parsing the repr strings older outputs stored.\"\"\"\n    if isinstance(value, dict):\n        return value\n    if isinstance(value, str) and value.strip().startswith('{'):\n        try:\n            parsed = ast.literal_eval(value.strip())\n            if isinstance(parsed, dict):\n                return parsed\n        except (ValueError, SyntaxError):\n            pass\n    return {}"}, {"id": "as_text", "kind": "function", "depth": 5, "inputs": ["value"], "returns": ["value if isinstance(value, str) else '' if value is None else str(value)"], "bases": [], "doc": "", "code": "def as_text(value: Any) -> str:\n    return value if isinstance(value, str) else '' if value is None else str(value)"}, {"id": "member_record", "kind": "function", "depth": 4, "inputs": ["name", "prefix", "info"], "returns": ["record"], "bases": [], "doc": "Normalise a function/method/class detail dict into the record schema.", "code": "def member_record(name: str, prefix: str, info: Dict) -> Dict:\n    \"\"\"Normalise a function/method/class detail dict into the record schema.\"\"\"\n    record: Dict[str, Any] = {'name': name}\n    for field in MEMBER_FIELDS:\n        value = info.get(f'{prefix}_{field}')\n        if field == 'call_inputs':\n            record[field] = as_dict(value)\n        elif field in ('docstring', 'code'):\n            record[field] = as_text(value)\n        else:\n            record[field] = as_list(value)\n    return record"}, {"id": "class_record", "kind": "function", "depth": 3, "inputs": ["name", "info"], "returns": ["record"], "bases": [], "doc": "Class record: class-level fields plus one member record per method.", "code": "def class_record(name: str, info: Dict) -> Dict:\n    \"\"\"Class record: class-level fields plus one member record per method.\"\"\"\n    record = member_record(name, 'class', info)\n    for field in ('inputs', 'defaults'):\n        record.pop(field, None)\n    record['bases'] = as_list(info.get('class_inheritance'))\n    record['attributes'] = as_list(info.get('class_attributes'))\n    record['methods'] = [member_record(key[len('class_method_'):], 'method', method_info) for key, method_info in info.items() if key.startswith('class_method_') and isinstance(method_info, dict)]\n    return record"}, {"id": "load_details", "kind": "function", "depth": 2, "inputs": ["path"], "returns": ["details"], "bases": [], "doc": "Parse a details.yaml, accepting the cp1252 encoding older versions wrote.", "code": "def load_details(path: Path) -> Dict:\n    \"\"\"Parse a details.yaml, accepting the cp1252 encoding older versions wrote.\"\"\"\n    raw = path.read_bytes()\n    try:\n        text = raw.decode('utf-8')\n    except UnicodeDecodeError:\n        text = raw.decode('cp1252', errors='replace')\n    details = yaml.load(text, Loader=YAML_LOADER)\n    if not isinstance(details, dict) or 'file_info' not in details:\n        raise ValueError('no file_info mapping')\n    return details"}, {"id": "read_instruct", "kind": "function", "depth": 2, "inputs": ["instruct_path"], "returns": ["[]", "[row for row in rows if isinstance(row, dict)]"], "bases": [], "doc": "", "code": "def read_instruct(instruct_path: Path) -> List[Dict]:\n    if not instruct_path.is_file():\n        return []\n    try:\n        rows = json.loads(instruct_path.read_text(encoding='utf-8'))\n    except (OSError, ValueError):\n        return []\n    if not isinstance(rows, list):\n        return []\n    return [row for row in rows if isinstance(row, dict)]"}, {"id": "find_doc", "kind": "function", "depth": 3, "inputs": ["file_info", "rows", "purpose_prefix"], "returns": ["doc.strip()", "as_text(row.get('output')).strip()", "''"], "bases": [], "doc": "The file_purpose answer: from file_info when present, else the instruct row.", "code": "def find_doc(file_info: Dict, rows: List[Dict], purpose_prefix: str) -> str:\n    \"\"\"The file_purpose answer: from file_info when present, else the instruct row.\"\"\"\n    doc = file_info.get('purpose')\n    if isinstance(doc, str) and doc.strip():\n        return doc.strip()\n    for row in rows:\n        if as_text(row.get('instruction')).startswith(purpose_prefix):\n            return as_text(row.get('output')).strip()\n    return ''"}, {"id": "strip_fence", "kind": "function", "depth": 3, "inputs": ["text"], "returns": ["text"], "bases": [], "doc": "Undo the ```python fence the instruct rows wrap their input in.", "code": "def strip_fence(text: str) -> str:\n    \"\"\"Undo the ```python fence the instruct rows wrap their input in.\"\"\"\n    if text.startswith('```'):\n        newline = text.find('\\n')\n        text = text[newline + 1:] if newline != -1 else ''\n        if text.endswith('\\n```'):\n            text = text[:-len('\\n```')]\n        elif text.endswith('```'):\n            text = text[:-len('```')]\n    return text"}, {"id": "_analyzer", "kind": "function", "depth": 4, "inputs": [], "returns": ["_ANALYZER or None"], "bases": [], "doc": "py2dataset's own AST analysis, imported lazily (it pulls in matplotlib).", "code": "def _analyzer() -> Any:\n    \"\"\"py2dataset's own AST analysis, imported lazily (it pulls in matplotlib).\"\"\"\n    global _ANALYZER\n    if _ANALYZER is None:\n        sys.path.insert(0, str(Path(__file__).resolve().parent))\n        try:\n            import py2dataset\n            _ANALYZER = py2dataset\n        except Exception:\n            _ANALYZER = False\n    return _ANALYZER or None"}, {"id": "reanalyze", "kind": "function", "depth": 3, "inputs": ["code"], "returns": ["None", "{'file_info': {'file_dependencies': visitor.file_info['file_dependencies'], 'file_constants': visitor.file_info['file_constants'], 'entire_code_graph': graph}, 'functions': visitor.functions, 'classes': visitor.classes}"], "bases": [], "doc": "Re-derive functions, classes and the call graph from source with py2dataset.", "code": "def reanalyze(code: str) -> Optional[Dict]:\n    \"\"\"Re-derive functions, classes and the call graph from source with py2dataset.\"\"\"\n    module = _analyzer()\n    if module is None:\n        return None\n    try:\n        tree = ast.parse(code)\n        visitor = module.CodeVisitor(code, tree)\n        visitor.analyze()\n        graph = module.code_graph(visitor.file_info['file_summary'], module.CallResolver(visitor.functions, visitor.classes))\n    except Exception:\n        return None\n    return {'file_info': {'file_dependencies': visitor.file_info['file_dependencies'], 'file_constants': visitor.file_info['file_constants'], 'entire_code_graph': graph}, 'functions': visitor.functions, 'classes': visitor.classes}"}, {"id": "recover_from_instruct", "kind": "function", "depth": 2, "inputs": ["rows", "purpose_prefix"], "returns": ["(None, '')", "(details, source)"], "bases": [], "doc": "Rebuild a details-shaped dict from the instruct rows. Returns (details, source).", "code": "def recover_from_instruct(rows: List[Dict], purpose_prefix: str) -> Tuple[Optional[Dict], str]:\n    \"\"\"Rebuild a details-shaped dict from the instruct rows. Returns (details, source).\"\"\"\n    longest = max((as_text(row.get('input')) for row in rows), key=len, default='')\n    code = strip_fence(longest)\n    if not code.strip():\n        return (None, '')\n    details = reanalyze(code)\n    source = 'instruct+reanalysis' if details else 'instruct'\n    details = details or {'file_info': {}, 'functions': {}, 'classes': {}}\n    details['file_info']['file_code'] = code\n    details['file_info']['purpose'] = find_doc({}, rows, purpose_prefix)\n    return (details, source)"}, {"id": "build_record", "kind": "function", "depth": 2, "inputs": ["library", "rel_path", "details", "doc", "source"], "returns": ["{'library': library, 'path': rel_path, 'sha1': hashlib.sha1(code.encode('utf-8')).hexdigest(), 'source': source, 'code': code, 'doc': doc, 'dependencies': as_list(file_info.get('file_dependencies')), 'constants': as_list(file_info.get('file_constants')), 'functions': [member_record(name, 'function', info) for name, info in (details.get('functions') or {}).items() if isinstance(info, dict)], 'classes': [class_record(name, info) for name, info in (details.get('classes') or {}).items() if isinstance(info, dict)], 'call_graph': {'nodes': list(graph.get('nodes') or []), 'edges': list(graph.get('edges') or [])}}"], "bases": [], "doc": "", "code": "def build_record(library: str, rel_path: str, details: Dict, doc: str, source: str) -> Dict:\n    file_info = details.get('file_info') or {}\n    code = as_text(file_info.get('file_code'))\n    graph = file_info.get('entire_code_graph') or {}\n    return {'library': library, 'path': rel_path, 'sha1': hashlib.sha1(code.encode('utf-8')).hexdigest(), 'source': source, 'code': code, 'doc': doc, 'dependencies': as_list(file_info.get('file_dependencies')), 'constants': as_list(file_info.get('file_constants')), 'functions': [member_record(name, 'function', info) for name, info in (details.get('functions') or {}).items() if isinstance(info, dict)], 'classes': [class_record(name, info) for name, info in (details.get('classes') or {}).items() if isinstance(info, dict)], 'call_graph': {'nodes': list(graph.get('nodes') or []), 'edges': list(graph.get('edges') or [])}}"}, {"id": "consolidate_library", "kind": "function", "depth": 1, "inputs": ["root", "library", "output_dir", "purpose_prefix"], "returns": ["stats"], "bases": [], "doc": "Write <library>.jsonl.gz from every *.details.yaml under root/library.", "code": "def consolidate_library(root: str, library: str, output_dir: str, purpose_prefix: str) -> Dict:\n    \"\"\"Write <library>.jsonl.gz from every *.details.yaml under root/library.\"\"\"\n    started = time.time()\n    lib_dir = Path(root) / library\n    out_path = Path(output_dir) / f'{library}.jsonl.gz'\n    stats: Dict[str, Any] = {'library': library, 'output': out_path.name}\n    stats.update({key: 0 for key in COUNTERS})\n    stats['failures'] = []\n    details_files = sorted(lib_dir.rglob('*.details.yaml'))\n    stats['files'] = len(details_files)\n    with gzip.open(out_path, 'wt', encoding='utf-8', compresslevel=6) as out:\n        for details_path in details_files:\n            source_name = details_path.name[:-len('.details.yaml')]\n            rel_path = (details_path.parent / source_name).relative_to(lib_dir).as_posix()\n            instruct_path = details_path.with_name(f'{source_name}.instruct.json')\n            rows: List[Dict] = []\n            source = 'details'\n            try:\n                details = load_details(details_path)\n            except Exception as e:\n                rows = read_instruct(instruct_path)\n                details, source = recover_from_instruct(rows, purpose_prefix)\n                if details is None:\n                    stats['failures'].append({'path': rel_path, 'error': str(e).splitlines()[0][:200]})\n                    continue\n            file_info = details.get('file_info') or {}\n            if not str(file_info.get('purpose') or '').strip() and (not rows):\n                rows = read_instruct(instruct_path)\n            doc = find_doc(file_info, rows, purpose_prefix)\n            record = build_record(library, rel_path, details, doc, source)\n            summary_puml = details_path.with_name(f'{source_name}.summary.puml')\n            if summary_puml.is_file():\n                record['summary_puml'] = summary_puml.read_text(encoding='utf-8')\n            out.write(json.dumps(record, ensure_ascii=False) + '\\n')\n            stats['records'] += 1\n            stats[{'details': 'from_details', 'instruct+reanalysis': 'recovered_reanalyzed', 'instruct': 'recovered_code_only'}[source]] += 1\n            stats['with_doc'] += bool(doc)\n            stats['functions'] += len(record['functions'])\n            stats['classes'] += len(record['classes'])\n            stats['methods'] += sum((len(c['methods']) for c in record['classes']))\n            stats['code_bytes'] += len(record['code'].encode('utf-8'))\n            stats['doc_chars'] += len(doc)\n    stats['output_bytes'] = out_path.stat().st_size\n    stats['seconds'] = round(time.time() - started, 1)\n    return stats"}, {"id": "parse_args", "kind": "function", "depth": 1, "inputs": ["argv"], "returns": ["{name: ' '.join(value).strip('\"') if isinstance(value, list) else value for name, value in vars(parser.parse_args(argv[1:])).items()}"], "bases": [], "doc": "Parse CLI arguments. A path may span several words (unquoted spaces).", "code": "def parse_args(argv: List[str]) -> Dict:\n    \"\"\"Parse CLI arguments. A path may span several words (unquoted spaces).\"\"\"\n    parser = argparse.ArgumentParser(description='Fold a py2dataset output tree into one JSONL per library.', allow_abbrev=False)\n    for name, default, help_text in CLI_OPTIONS:\n        if isinstance(default, bool):\n            parser.add_argument(f'--{name}', action='store_true', help=help_text)\n        else:\n            parser.add_argument(f'--{name}', nargs='+', default=[default], metavar='VALUE', help=f'{help_text} Default: {default}' if default else help_text)\n    return {name: ' '.join(value).strip('\"') if isinstance(value, list) else value for name, value in vars(parser.parse_args(argv[1:])).items()}"}, {"id": "purpose_prefix_from", "kind": "function", "depth": 1, "inputs": ["questions_pathname"], "returns": ["str(question['text']).split('{filename}')[0]", "DEFAULT_PURPOSE_PREFIX"], "bases": [], "doc": "Text of the file_purpose question up to {filename}, or the historic default.", "code": "def purpose_prefix_from(questions_pathname: str) -> str:\n    \"\"\"Text of the file_purpose question up to {filename}, or the historic default.\"\"\"\n    try:\n        questions = json.loads(Path(questions_pathname).read_text(encoding='utf-8'))\n        for question in questions:\n            if question.get('id') == 'file_purpose':\n                return str(question['text']).split('{filename}')[0]\n    except (OSError, ValueError, KeyError, AttributeError, TypeError):\n        pass\n    return DEFAULT_PURPOSE_PREFIX"}, {"id": "_log_library", "kind": "function", "depth": 1, "inputs": ["stats"], "returns": ["None"], "bases": [], "doc": "", "code": "def _log_library(stats: Dict) -> None:\n    if 'error' in stats:\n        return\n    recovered = stats['recovered_reanalyzed'] + stats['recovered_code_only']\n    logging.info(f\"{stats['library']}: {stats['records']}/{stats['files']} files, {stats['with_doc']} with doc, {stats['functions'] + stats['methods']} functions+methods, {stats['classes']} classes, {stats['output_bytes'] / 1000000.0:.1f} MB, {stats['seconds']}s\" + (f', {recovered} recovered from instruct' if recovered else '') + (f\", {len(stats['failures'])} FAILED\" if stats['failures'] else ''))"}, {"id": "main", "kind": "function", "depth": 0, "inputs": [], "returns": [], "bases": [], "doc": "", "code": "def main() -> None:\n    params = parse_args(sys.argv)\n    if params['quiet']:\n        logging.getLogger().setLevel(logging.WARNING)\n    root = Path(params['root'])\n    if not root.is_dir():\n        logging.error(f'Not a directory: {root}')\n        sys.exit(1)\n    libraries = sorted((d.name for d in root.iterdir() if d.is_dir()))\n    if params['libs']:\n        wanted = [name.strip() for name in params['libs'].split(',') if name.strip()]\n        missing = [name for name in wanted if name not in libraries]\n        if missing:\n            logging.error(f\"Not under {root}: {', '.join(missing)}\")\n            sys.exit(1)\n        libraries = wanted\n    if not libraries:\n        logging.error(f'No library directories under {root}')\n        sys.exit(1)\n    output_dir = Path(params['output_dir'])\n    output_dir.mkdir(parents=True, exist_ok=True)\n    purpose_prefix = purpose_prefix_from(params['questions_pathname'])\n    requested = int(params['workers'] or os.cpu_count() or 1)\n    workers = max(1, min(requested, len(libraries)))\n    loader = 'libyaml' if YAML_LOADER is not yaml.SafeLoader else 'pure-Python yaml'\n    logging.info(f'Consolidating {len(libraries)} libraries from {root} into {output_dir} ({workers} workers, {loader})')\n    started = time.time()\n    results: List[Dict] = []\n    if workers == 1:\n        for library in libraries:\n            results.append(consolidate_library(str(root), library, str(output_dir), purpose_prefix))\n            _log_library(results[-1])\n    else:\n        with ProcessPoolExecutor(max_workers=workers) as pool:\n            futures = {pool.submit(consolidate_library, str(root), library, str(output_dir), purpose_prefix): library for library in libraries}\n            for future in as_completed(futures):\n                try:\n                    stats = future.result()\n                except Exception as e:\n                    stats = {'library': futures[future], 'error': str(e), 'records': 0}\n                    logging.error(f\"{stats['library']}: FAILED - {e}\")\n                results.append(stats)\n                _log_library(stats)\n    results.sort(key=lambda s: s['library'])\n    totals = {key: sum((s.get(key, 0) for s in results)) for key in COUNTERS}\n    totals['failures'] = sum((len(s.get('failures', [])) for s in results))\n    totals['seconds'] = round(time.time() - started, 1)\n    manifest = {'root': str(root.resolve()), 'created': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'schema': 'consolidate_outputs v1', 'totals': totals, 'libraries': results}\n    (output_dir / 'manifest.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding='utf-8')\n    recovered = totals['recovered_reanalyzed'] + totals['recovered_code_only']\n    logging.info(f\"Done: {totals['records']:,} records from {totals['files']:,} files in {len(results)} libraries, {totals['with_doc']:,} with documentation, {recovered:,} recovered from instruct, {totals['failures']} failures, {totals['output_bytes'] / 1000000000.0:.2f} GB written in {totals['seconds']}s. Manifest: {output_dir / 'manifest.json'}\")"}, {"id": "isinstance", "kind": "external", "depth": 6, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "list", "kind": "external", "depth": 6, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "value.strip", "kind": "external", "depth": 6, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "text.startswith", "kind": "external", "depth": 6, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "text.endswith", "kind": "external", "depth": 6, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "ast.literal_eval", "kind": "external", "depth": 6, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "value.strip().startswith", "kind": "external", "depth": 6, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "str", "kind": "external", "depth": 6, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "info.get", "kind": "external", "depth": 5, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "record.pop", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "len", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "info.items", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "key.startswith", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "path.read_bytes", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "raw.decode", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "yaml.load", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "ValueError", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "instruct_path.is_file", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "json.loads", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "instruct_path.read_text", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "file_info.get", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "doc.strip", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "as_text(row.get('instruction')).startswith", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "row.get", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "as_text(row.get('output')).strip", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "text.find", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "sys.path.insert", "kind": "external", "depth": 5, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "Path(__file__).resolve", "kind": "external", "depth": 5, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "Path", "kind": "external", "depth": 5, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "ast.parse", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "module.CodeVisitor", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "visitor.analyze", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "module.code_graph", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "module.CallResolver", "kind": "external", "depth": 4, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "max", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "code.strip", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "details.get", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "hashlib.sha1(code.encode('utf-8')).hexdigest", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "hashlib.sha1", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "code.encode", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "(details.get('functions') or {}).items", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "(details.get('classes') or {}).items", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "graph.get", "kind": "external", "depth": 3, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "time.time", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "stats.update", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "sorted", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "lib_dir.rglob", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "gzip.open", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "(details_path.parent / source_name).relative_to(lib_dir).as_posix", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "(details_path.parent / source_name).relative_to", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "details_path.with_name", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "stats['failures'].append", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "str(e).splitlines", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "str(file_info.get('purpose') or '').strip", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "summary_puml.is_file", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "summary_puml.read_text", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "out.write", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "json.dumps", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "bool", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "sum", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "record['code'].encode", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "out_path.stat", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "round", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "argparse.ArgumentParser", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "parser.add_argument", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "' '.join(value).strip", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "' '.join", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "vars(parser.parse_args(argv[1:])).items", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "vars", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "parser.parse_args", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "Path(questions_pathname).read_text", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "question.get", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "str(question['text']).split", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "logging.info", "kind": "external", "depth": 2, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "logging.getLogger().setLevel", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "logging.getLogger", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "root.is_dir", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "logging.error", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "sys.exit", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "root.iterdir", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "d.is_dir", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "name.strip", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "params['libs'].split", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "', '.join", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "output_dir.mkdir", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "int", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "os.cpu_count", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "min", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "results.append", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "ProcessPoolExecutor", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "pool.submit", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "as_completed", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "future.result", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "results.sort", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "s.get", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "root.resolve", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "datetime.now(timezone.utc).isoformat", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "datetime.now", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}, {"id": "(output_dir / 'manifest.json').write_text", "kind": "external", "depth": 1, "inputs": [], "returns": [], "bases": [], "doc": "", "code": ""}], "edges": [{"source": "as_list", "target": "isinstance", "args": ["value", "(list, tuple)", "str", "parsed"]}, {"source": "as_list", "target": "list", "args": ["value", "parsed"]}, {"source": "as_list", "target": "value.strip", "args": []}, {"source": "as_list", "target": "text.startswith", "args": ["'['"]}, {"source": "as_list", "target": "text.endswith", "args": ["']'"]}, {"source": "as_list", "target": "ast.literal_eval", "args": ["text"]}, {"source": "as_dict", "target": "isinstance", "args": ["value", "dict", "str", "parsed"]}, {"source": "as_dict", "target": "value.strip().startswith", "args": ["'{'"]}, {"source": "as_dict", "target": "value.strip", "args": []}, {"source": "as_dict", "target": "ast.literal_eval", "args": ["value.strip()"]}, {"source": "as_text", "target": "isinstance", "args": ["value", "str"]}, {"source": "as_text", "target": "str", "args": ["value"]}, {"source": "member_record", "target": "info.get", "args": ["f'{prefix}_{field}'"]}, {"source": "member_record", "target": "as_dict", "args": ["value"]}, {"source": "member_record", "target": "as_text", "args": ["value"]}, {"source": "member_record", "target": "as_list", "args": ["value"]}, {"source": "class_record", "target": "member_record", "args": ["name", "'class'", "info", "key[len('class_method_'):]", "'method'", "method_info"]}, {"source": "class_record", "target": "record.pop", "args": ["field", "None"]}, {"source": "class_record", "target": "as_list", "args": ["info.get('class_inheritance')", "info.get('class_attributes')"]}, {"source": "class_record", "target": "info.get", "args": ["'class_inheritance'", "'class_attributes'"]}, {"source": "class_record", "target": "len", "args": ["'class_method_'"]}, {"source": "class_record", "target": "info.items", "args": []}, {"source": "class_record", "target": "key.startswith", "args": ["'class_method_'"]}, {"source": "class_record", "target": "isinstance", "args": ["method_info", "dict"]}, {"source": "load_details", "target": "path.read_bytes", "args": []}, {"source": "load_details", "target": "raw.decode", "args": ["'utf-8'", "'cp1252'"]}, {"source": "load_details", "target": "yaml.load", "args": ["text"]}, {"source": "load_details", "target": "isinstance", "args": ["details", "dict"]}, {"source": "load_details", "target": "ValueError", "args": ["'no file_info mapping'"]}, {"source": "read_instruct", "target": "instruct_path.is_file", "args": []}, {"source": "read_instruct", "target": "json.loads", "args": ["instruct_path.read_text(encoding='utf-8')"]}, {"source": "read_instruct", "target": "instruct_path.read_text", "args": []}, {"source": "read_instruct", "target": "isinstance", "args": ["rows", "list", "row", "dict"]}, {"source": "find_doc", "target": "file_info.get", "args": ["'purpose'"]}, {"source": "find_doc", "target": "isinstance", "args": ["doc", "str"]}, {"source": "find_doc", "target": "doc.strip", "args": []}, {"source": "find_doc", "target": "as_text(row.get('instruction')).startswith", "args": ["purpose_prefix"]}, {"source": "find_doc", "target": "as_text", "args": ["row.get('instruction')", "row.get('output')"]}, {"source": "find_doc", "target": "row.get", "args": ["'instruction'", "'output'"]}, {"source": "find_doc", "target": "as_text(row.get('output')).strip", "args": []}, {"source": "strip_fence", "target": "text.startswith", "args": ["'```'"]}, {"source": "strip_fence", "target": "text.find", "args": ["'\\n'"]}, {"source": "strip_fence", "target": "text.endswith", "args": ["'\\n```'", "'```'"]}, {"source": "strip_fence", "target": "len", "args": ["'\\n```'", "'```'"]}, {"source": "_analyzer", "target": "sys.path.insert", "args": ["0", "str(Path(__file__).resolve().parent)"]}, {"source": "_analyzer", "target": "str", "args": ["Path(__file__).resolve().parent"]}, {"source": "_analyzer", "target": "Path(__file__).resolve", "args": []}, {"source": "_analyzer", "target": "Path", "args": ["__file__"]}, {"source": "reanalyze", "target": "_analyzer", "args": []}, {"source": "reanalyze", "target": "ast.parse", "args": ["code"]}, {"source": "reanalyze", "target": "module.CodeVisitor", "args": ["code", "tree"]}, {"source": "reanalyze", "target": "visitor.analyze", "args": []}, {"source": "reanalyze", "target": "module.code_graph", "args": ["visitor.file_info['file_summary']", "module.CallResolver(visitor.functions, visitor.classes)"]}, {"source": "reanalyze", "target": "module.CallResolver", "args": ["visitor.functions", "visitor.classes"]}, {"source": "recover_from_instruct", "target": "max", "args": ["(as_text(row.get('input')) for row in rows)"]}, {"source": "recover_from_instruct", "target": "as_text", "args": ["row.get('input')"]}, {"source": "recover_from_instruct", "target": "row.get", "args": ["'input'"]}, {"source": "recover_from_instruct", "target": "strip_fence", "args": ["longest"]}, {"source": "recover_from_instruct", "target": "code.strip", "args": []}, {"source": "recover_from_instruct", "target": "reanalyze", "args": ["code"]}, {"source": "recover_from_instruct", "target": "find_doc", "args": ["{}", "rows", "purpose_prefix"]}, {"source": "build_record", "target": "details.get", "args": ["'file_info'", "'functions'", "'classes'"]}, {"source": "build_record", "target": "as_text", "args": ["file_info.get('file_code')"]}, {"source": "build_record", "target": "file_info.get", "args": ["'file_code'", "'entire_code_graph'", "'file_dependencies'", "'file_constants'"]}, {"source": "build_record", "target": "hashlib.sha1(code.encode('utf-8')).hexdigest", "args": []}, {"source": "build_record", "target": "hashlib.sha1", "args": ["code.encode('utf-8')"]}, {"source": "build_record", "target": "code.encode", "args": ["'utf-8'"]}, {"source": "build_record", "target": "as_list", "args": ["file_info.get('file_dependencies')", "file_info.get('file_constants')"]}, {"source": "build_record", "target": "member_record", "args": ["name", "'function'", "info"]}, {"source": "build_record", "target": "(details.get('functions') or {}).items", "args": []}, {"source": "build_record", "target": "isinstance", "args": ["info", "dict"]}, {"source": "build_record", "target": "class_record", "args": ["name", "info"]}, {"source": "build_record", "target": "(details.get('classes') or {}).items", "args": []}, {"source": "build_record", "target": "list", "args": ["graph.get('nodes') or []", "graph.get('edges') or []"]}, {"source": "build_record", "target": "graph.get", "args": ["'nodes'", "'edges'"]}, {"source": "consolidate_library", "target": "time.time", "args": []}, {"source": "consolidate_library", "target": "Path", "args": ["root", "output_dir"]}, {"source": "consolidate_library", "target": "stats.update", "args": ["{key: 0 for key in COUNTERS}"]}, {"source": "consolidate_library", "target": "sorted", "args": ["lib_dir.rglob('*.details.yaml')"]}, {"source": "consolidate_library", "target": "lib_dir.rglob", "args": ["'*.details.yaml'"]}, {"source": "consolidate_library", "target": "len", "args": ["details_files", "'.details.yaml'", "record['functions']", "record['classes']", "c['methods']", "record['code'].encode('utf-8')", "doc"]}, {"source": "consolidate_library", "target": "gzip.open", "args": ["out_path", "'wt'"]}, {"source": "consolidate_library", "target": "(details_path.parent / source_name).relative_to(lib_dir).as_posix", "args": []}, {"source": "consolidate_library", "target": "(details_path.parent / source_name).relative_to", "args": ["lib_dir"]}, {"source": "consolidate_library", "target": "details_path.with_name", "args": ["f'{source_name}.instruct.json'", "f'{source_name}.summary.puml'"]}, {"source": "consolidate_library", "target": "load_details", "args": ["details_path"]}, {"source": "consolidate_library", "target": "read_instruct", "args": ["instruct_path"]}, {"source": "consolidate_library", "target": "recover_from_instruct", "args": ["rows", "purpose_prefix"]}, {"source": "consolidate_library", "target": "stats['failures'].append", "args": ["{'path': rel_path, 'error': str(e).splitlines()[0][:200]}"]}, {"source": "consolidate_library", "target": "str(e).splitlines", "args": []}, {"source": "consolidate_library", "target": "str", "args": ["e", "file_info.get('purpose') or ''"]}, {"source": "consolidate_library", "target": "details.get", "args": ["'file_info'"]}, {"source": "consolidate_library", "target": "str(file_info.get('purpose') or '').strip", "args": []}, {"source": "consolidate_library", "target": "file_info.get", "args": ["'purpose'"]}, {"source": "consolidate_library", "target": "find_doc", "args": ["file_info", "rows", "purpose_prefix"]}, {"source": "consolidate_library", "target": "build_record", "args": ["library", "rel_path", "details", "doc", "source"]}, {"source": "consolidate_library", "target": "summary_puml.is_file", "args": []}, {"source": "consolidate_library", "target": "summary_puml.read_text", "args": []}, {"source": "consolidate_library", "target": "out.write", "args": ["json.dumps(record, ensure_ascii=False) + '\\n'"]}, {"source": "consolidate_library", "target": "json.dumps", "args": ["record"]}, {"source": "consolidate_library", "target": "bool", "args": ["doc"]}, {"source": "consolidate_library", "target": "sum", "args": ["(len(c['methods']) for c in record['classes'])"]}, {"source": "consolidate_library", "target": "record['code'].encode", "args": ["'utf-8'"]}, {"source": "consolidate_library", "target": "out_path.stat", "args": []}, {"source": "consolidate_library", "target": "round", "args": ["time.time() - started", "1"]}, {"source": "parse_args", "target": "argparse.ArgumentParser", "args": []}, {"source": "parse_args", "target": "isinstance", "args": ["default", "bool", "value", "list"]}, {"source": "parse_args", "target": "parser.add_argument", "args": ["f'--{name}'"]}, {"source": "parse_args", "target": "' '.join(value).strip", "args": ["'\"'"]}, {"source": "parse_args", "target": "' '.join", "args": ["value"]}, {"source": "parse_args", "target": "vars(parser.parse_args(argv[1:])).items", "args": []}, {"source": "parse_args", "target": "vars", "args": ["parser.parse_args(argv[1:])"]}, {"source": "parse_args", "target": "parser.parse_args", "args": ["argv[1:]"]}, {"source": "purpose_prefix_from", "target": "json.loads", "args": ["Path(questions_pathname).read_text(encoding='utf-8')"]}, {"source": "purpose_prefix_from", "target": "Path(questions_pathname).read_text", "args": []}, {"source": "purpose_prefix_from", "target": "Path", "args": ["questions_pathname"]}, {"source": "purpose_prefix_from", "target": "question.get", "args": ["'id'"]}, {"source": "purpose_prefix_from", "target": "str(question['text']).split", "args": ["'{filename}'"]}, {"source": "purpose_prefix_from", "target": "str", "args": ["question['text']"]}, {"source": "_log_library", "target": "logging.info", "args": ["f\"{stats['library']}: {stats['records']}/{stats['files']} files, {stats['with_doc']} with doc, {stats['functions'] + stats['methods']} functions+methods, {stats['classes']} classes, {stats['output_bytes'] / 1000000.0:.1f} MB, {stats['seconds']}s\" + (f', {recovered} recovered from instruct' if recovered else '') + (f\", {len(stats['failures'])} FAILED\" if stats['failures'] else '')"]}, {"source": "_log_library", "target": "len", "args": ["stats['failures']"]}, {"source": "main", "target": "parse_args", "args": ["sys.argv"]}, {"source": "main", "target": "logging.getLogger().setLevel", "args": ["logging.WARNING"]}, {"source": "main", "target": "logging.getLogger", "args": []}, {"source": "main", "target": "Path", "args": ["params['root']", "params['output_dir']"]}, {"source": "main", "target": "root.is_dir", "args": []}, {"source": "main", "target": "logging.error", "args": ["f'Not a directory: {root}'", "f\"Not under {root}: {', '.join(missing)}\"", "f'No library directories under {root}'", "f\"{stats['library']}: FAILED - {e}\""]}, {"source": "main", "target": "sys.exit", "args": ["1"]}, {"source": "main", "target": "sorted", "args": ["(d.name for d in root.iterdir() if d.is_dir())"]}, {"source": "main", "target": "root.iterdir", "args": []}, {"source": "main", "target": "d.is_dir", "args": []}, {"source": "main", "target": "name.strip", "args": []}, {"source": "main", "target": "params['libs'].split", "args": ["','"]}, {"source": "main", "target": "', '.join", "args": ["missing"]}, {"source": "main", "target": "output_dir.mkdir", "args": []}, {"source": "main", "target": "purpose_prefix_from", "args": ["params['questions_pathname']"]}, {"source": "main", "target": "int", "args": ["params['workers'] or os.cpu_count() or 1"]}, {"source": "main", "target": "os.cpu_count", "args": []}, {"source": "main", "target": "max", "args": ["1", "min(requested, len(libraries))"]}, {"source": "main", "target": "min", "args": ["requested", "len(libraries)"]}, {"source": "main", "target": "len", "args": ["libraries", "s.get('failures', [])", "results"]}, {"source": "main", "target": "logging.info", "args": ["f'Consolidating {len(libraries)} libraries from {root} into {output_dir} ({workers} workers, {loader})'", "f\"Done: {totals['records']:,} records from {totals['files']:,} files in {len(results)} libraries, {totals['with_doc']:,} with documentation, {recovered:,} recovered from instruct, {totals['failures']} failures, {totals['output_bytes'] / 1000000000.0:.2f} GB written in {totals['seconds']}s. Manifest: {output_dir / 'manifest.json'}\""]}, {"source": "main", "target": "time.time", "args": []}, {"source": "main", "target": "results.append", "args": ["consolidate_library(str(root), library, str(output_dir), purpose_prefix)", "stats"]}, {"source": "main", "target": "consolidate_library", "args": ["str(root)", "library", "str(output_dir)", "purpose_prefix"]}, {"source": "main", "target": "str", "args": ["root", "output_dir", "e", "root.resolve()"]}, {"source": "main", "target": "_log_library", "args": ["results[-1]", "stats"]}, {"source": "main", "target": "ProcessPoolExecutor", "args": []}, {"source": "main", "target": "pool.submit", "args": ["consolidate_library", "str(root)", "library", "str(output_dir)", "purpose_prefix"]}, {"source": "main", "target": "as_completed", "args": ["futures"]}, {"source": "main", "target": "future.result", "args": []}, {"source": "main", "target": "results.sort", "args": []}, {"source": "main", "target": "sum", "args": ["(s.get(key, 0) for s in results)", "(len(s.get('failures', [])) for s in results)"]}, {"source": "main", "target": "s.get", "args": ["key", "0", "'failures'", "[]"]}, {"source": "main", "target": "round", "args": ["time.time() - started", "1"]}, {"source": "main", "target": "root.resolve", "args": []}, {"source": "main", "target": "datetime.now(timezone.utc).isoformat", "args": []}, {"source": "main", "target": "datetime.now", "args": ["timezone.utc"]}, {"source": "main", "target": "(output_dir / 'manifest.json').write_text", "args": ["json.dumps(manifest, indent=2, ensure_ascii=False)"]}, {"source": "main", "target": "json.dumps", "args": ["manifest"]}]};
+
+const SVG = "http://www.w3.org/2000/svg";
+const CHAR = 6.7, PAD = 8, HEIGHT = 18, ROW = 26, GAP = 90;
+const byId = new Map(DATA.nodes.map(node => [node.id, node]));
+const calls = new Map(DATA.nodes.map(node => [node.id, []]));
+const callers = new Map(DATA.nodes.map(node => [node.id, []]));
+for (const edge of DATA.edges) {
+  calls.get(edge.source).push(edge);
+  callers.get(edge.target).push(edge);
+}
+
+const svg = document.getElementById("graph");
+const view = document.getElementById("view");
+const edgeLayer = document.getElementById("edges");
+const nodeLayer = document.getElementById("nodes");
+const panel = document.getElementById("panel");
+const state = { selected: null, external: false, isolate: false, query: "", x: 20, y: 20, k: 1 };
+let positions = new Map();
+
+function el(tag, attrs = {}, text) {
+  const node = document.createElementNS(SVG, tag);
+  for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function html(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function neighbours(id) {
+  const ids = new Set([id]);
+  calls.get(id).forEach(edge => ids.add(edge.target));
+  callers.get(id).forEach(edge => ids.add(edge.source));
+  return ids;
+}
+
+function visibleNodes() {
+  let nodes = DATA.nodes.filter(node => state.external || node.kind !== "external");
+  if (state.isolate && state.selected) {
+    const keep = neighbours(state.selected);
+    nodes = nodes.filter(node => keep.has(node.id));
+  }
+  return nodes;
+}
+
+// One column per call depth, callers to the left of what they call. Within a
+// column, nodes sit near the average row of their callers to shorten edges.
+function layout(nodes) {
+  const depths = [...new Set(nodes.map(node => node.depth))].sort((a, b) => a - b);
+  const columns = depths.map(depth => nodes.filter(node => node.depth === depth));
+  const tallest = Math.max(1, ...columns.map(column => column.length));
+  const placed = new Map();
+  let x = 0;
+  for (const column of columns) {
+    const rank = node => {
+      const rows = callers.get(node.id).map(edge => placed.get(edge.source)).filter(Boolean).map(p => p.y);
+      return rows.length ? rows.reduce((sum, y) => sum + y, 0) / rows.length : Infinity;
+    };
+    const ordered = column.map((node, index) => [rank(node), index, node])
+      .sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+    const width = Math.max(...column.map(node => node.id.length)) * CHAR + 2 * PAD;
+    const top = (tallest - column.length) * ROW / 2;
+    ordered.forEach(([, , node], row) => placed.set(node.id, { x, y: top + row * ROW, w: width }));
+    x += width + GAP;
+  }
+  return placed;
+}
+
+function edgePath(from, to) {
+  const x1 = from.x + from.w, y1 = from.y + HEIGHT / 2;
+  const x2 = to.x, y2 = to.y + HEIGHT / 2;
+  const bend = Math.max(40, Math.abs(x2 - x1) / 2);
+  return `M${x1},${y1} C${x1 + bend},${y1} ${x2 - bend},${y2} ${x2},${y2}`;
+}
+
+function draw() {
+  positions = layout(visibleNodes());
+  edgeLayer.replaceChildren();
+  nodeLayer.replaceChildren();
+  const near = state.selected ? neighbours(state.selected) : null;
+  const query = state.query.toLowerCase();
+
+  for (const edge of DATA.edges) {
+    const from = positions.get(edge.source), to = positions.get(edge.target);
+    if (!from || !to || edge.source === edge.target) continue;
+    let cls = "edge";
+    if (edge.source === state.selected) cls += " calls";
+    else if (edge.target === state.selected) cls += " callers";
+    else if (state.selected || query) cls += " dim";
+    edgeLayer.append(el("path", { class: cls, d: edgePath(from, to), "marker-end": "url(#arrow)" }));
+  }
+  for (const [id, p] of positions) {
+    const node = byId.get(id);
+    const matches = query && id.toLowerCase().includes(query);
+    let cls = `node ${node.kind}`;
+    if (id === state.selected) cls += " selected";
+    if (matches) cls += " match";
+    if ((near && !near.has(id)) || (query && !matches && !(near && near.has(id)))) cls += " dim";
+    const group = el("g", { class: cls, transform: `translate(${p.x},${p.y})`, tabindex: 0 });
+    group.append(el("rect", { width: p.w, height: HEIGHT, rx: 4 }), el("text", { x: PAD, y: 13 }, id));
+    group.append(el("title", {}, `${node.kind} ${id}`));
+    group.addEventListener("click", event => { event.stopPropagation(); select(id === state.selected ? null : id); });
+    group.addEventListener("keydown", event => { if (event.key === "Enter") select(id); });
+    nodeLayer.append(group);
+  }
+  applyView();
+}
+
+function applyView() {
+  view.setAttribute("transform", `translate(${state.x},${state.y}) scale(${state.k})`);
+}
+
+// Scale the graph to the window. `minScale` keeps labels readable on first
+// load: a wide graph then starts at its entry points and is panned, not shrunk.
+function fit(minScale = 0.05) {
+  if (!positions.size) return;
+  const all = [...positions.values()];
+  const width = Math.max(...all.map(p => p.x + p.w)), height = Math.max(...all.map(p => p.y + HEIGHT));
+  const box = svg.getBoundingClientRect();
+  state.k = Math.min(1.5, (box.width - 40) / width, (box.height - 40) / height);
+  state.k = Math.max(state.k, minScale);
+  state.x = Math.max(20, (box.width - width * state.k) / 2);
+  state.y = (box.height - height * state.k) / 2;
+  applyView();
+}
+
+function centreOn(id) {
+  const p = positions.get(id);
+  if (!p) return;
+  const box = svg.getBoundingClientRect();
+  state.k = Math.max(state.k, 0.8);
+  state.x = box.width / 2 - (p.x + p.w / 2) * state.k;
+  state.y = box.height / 2 - (p.y + HEIGHT / 2) * state.k;
+  applyView();
+}
+
+function select(id, centre = false) {
+  state.selected = id;
+  if (id && byId.get(id).kind === "external" && !state.external) {
+    state.external = true;
+    document.getElementById("external").checked = true;
+  }
+  draw();
+  if (state.isolate) fit(0.75);
+  else if (centre && id) centreOn(id);
+  showPanel();
+}
+
+function linkList(title, edges, pick) {
+  const fragment = document.createDocumentFragment();
+  const unique = new Map(edges.map(edge => [pick(edge), edge]));
+  fragment.append(html("h3", `${title} (${unique.size})`));
+  if (!unique.size) { fragment.append(html("p", "none", "muted")); return fragment; }
+  const list = html("ul");
+  for (const [id, edge] of unique) {
+    const item = html("li");
+    const button = html("button", id);
+    button.type = "button";
+    button.addEventListener("click", () => select(id, true));
+    item.append(button);
+    if (title === "Calls" && edge.args.length) item.append(`(${edge.args.join(", ")})`);
+    list.append(item);
+  }
+  fragment.append(list);
+  return fragment;
+}
+
+function showPanel() {
+  panel.replaceChildren();
+  const node = byId.get(state.selected);
+  if (!node) {
+    const count = kind => DATA.nodes.filter(n => n.kind === kind).length;
+    panel.append(
+      html("h2", document.title),
+      html("p", `${count("function")} functions, ${count("method")} methods, ${count("class")} classes, `
+        + `${count("external")} external calls, ${DATA.edges.length} call edges.`),
+      html("p", "Callers are to the left of what they call. Click a node to see what it calls, "
+        + "what calls it, and its source. Drag to pan, scroll to zoom.", "muted"));
+    return;
+  }
+  panel.append(html("h2", node.id), html("span", node.kind, "badge"));
+  if (calls.get(node.id).some(edge => edge.target === node.id)) panel.append(" ", html("span", "recursive", "badge"));
+  for (const [title, values] of [["Inputs", node.inputs], ["Returns", node.returns], ["Inherits", node.bases]]) {
+    if (values.length) panel.append(html("h3", title), html("p", values.join(", ")));
+  }
+  if (node.doc) panel.append(html("h3", "Docstring"), html("p", node.doc, "doc"));
+  panel.append(linkList("Calls", calls.get(node.id), edge => edge.target));
+  panel.append(linkList("Called by", callers.get(node.id), edge => edge.source));
+  if (node.code) panel.append(html("h3", "Source"), html("pre", node.code));
+}
+
+// --- controls ---
+document.getElementById("search").addEventListener("input", event => { state.query = event.target.value.trim(); draw(); });
+document.getElementById("external").addEventListener("change", event => { state.external = event.target.checked; draw(); fit(0.75); });
+document.getElementById("isolate").addEventListener("change", event => { state.isolate = event.target.checked; draw(); fit(0.75); });
+document.getElementById("fit").addEventListener("click", () => fit());
+
+let drag = null;
+svg.addEventListener("pointerdown", event => {
+  drag = { x: event.clientX, y: event.clientY, moved: false };
+});
+svg.addEventListener("pointermove", event => {
+  if (!drag) return;
+  const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+  if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+  drag.moved = true;
+  svg.classList.add("dragging");
+  state.x += dx; state.y += dy;
+  drag.x = event.clientX; drag.y = event.clientY;
+  applyView();
+});
+window.addEventListener("pointerup", () => { svg.classList.remove("dragging"); setTimeout(() => { drag = null; }, 0); });
+svg.addEventListener("click", () => { if (!drag || !drag.moved) select(null); });
+svg.addEventListener("wheel", event => {
+  event.preventDefault();
+  const box = svg.getBoundingClientRect();
+  const px = event.clientX - box.left, py = event.clientY - box.top;
+  const k = Math.min(4, Math.max(0.05, state.k * Math.exp(-event.deltaY * 0.0015)));
+  state.x = px - (px - state.x) * (k / state.k);
+  state.y = py - (py - state.y) * (k / state.k);
+  state.k = k;
+  applyView();
+}, { passive: false });
+
+draw();
+fit(0.75);
+showPanel();
+</script>
+</body>
+</html>

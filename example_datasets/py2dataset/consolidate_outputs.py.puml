@@ -1,0 +1,506 @@
+@startuml
+title consolidate_outputs.py
+skinparam shadowing false
+skinparam defaultFontName Consolas
+skinparam defaultFontSize 11
+skinparam ActivityBorderColor #495057
+skinparam ActivityDiamondBackgroundColor #FFF9DB
+skinparam PartitionBorderColor #868E96
+skinparam NoteBackgroundColor #FFFDF0
+skinparam NoteBorderColor #CED4DA
+start
+-- Imports and Globals --
+partition #F1F3F5 "Imports and Globals" {
+    :import argparse;
+    :import ast;
+    :import gzip;
+    :import hashlib;
+    :import json;
+    :import logging;
+    :import os;
+    :import sys;
+    :import time;
+    :from concurrent.futures import ProcessPoolExecutor, as_completed;
+    :from datetime import datetime, timezone;
+    :from pathlib import Path;
+    :from typing import Any, Dict, List, Optional, Tuple;
+    :import yaml;
+    :YAML_LOADER = getattr(yaml, 'CSafeLoader', yaml.SafeLoader);
+    :DEFAULT_PURPOSE_PREFIX = 'I) Describe the Purpose';
+    :MEMBER_FIELDS = ('inputs', 'defaults', 'returns', 'calls', 'call_inputs',\n'variables', 'decorators', 'annotations', 'docstring', 'code');
+    :COUNTERS = ('files', 'records', 'from_details', 'recovered_reanalyzed',\n'recovered_code_only', 'with_doc', 'functions', 'methods', 'classes',\n'code_bytes', 'doc_chars', 'output_bytes');
+    :logging.basicConfig(level=logging.INFO, format='%(message)s');
+    :_ANALYZER: Any = None;
+    :CLI_OPTIONS = (('root', './algs/', 'Output tree to consolidate; each top-level\ndirectory is one library.'), ('output_dir', './consolidated/', 'Where\n<library>.jsonl.gz and manifest.json go.'), ('questions_pathname',\n'./py2dataset_questions.json', 'Questions file, used to recognise the\ndocumentation row.'), ('libs', '', 'Comma-separated libraries to process.\nDefault: all.'), ('workers', '', 'Libraries processed in parallel. Default: CPU\ncount.'), ('quiet', False, 'Limit logging.'));
+}
+-- Module Body --
+partition #FFE8CC "Module Body" {
+    if (~__name~__ == '~__main~__') then (yes)
+        :main();
+        -[#1971C2]-> calls;
+        :<b>main</b>(); <<#DBE4FF>>
+    endif
+}
+-- Functions --
+partition #D0EBFF "function main()" {
+    :<b>def</b> main; <<#D0EBFF>>
+    :params = parse_args(sys.argv);
+    -[#1971C2]-> calls;
+    :<b>parse_args</b>(sys.argv); <<#DBE4FF>>
+    if (params['quiet']) then (yes)
+        :logging.getLogger().setLevel(logging.WARNING);
+    endif
+    :root = Path(params['root']);
+    if (not root.is_dir()) then (yes)
+        :logging.error(f'Not a directory: {root}');
+        :sys.exit(1);
+    endif
+    :libraries = sorted((d.name for d in root.iterdir() if d.is_dir()));
+    if (params['libs']) then (yes)
+        :wanted = [name.strip() for name in params['libs'].split(',') if name.strip()];
+        :missing = [name for name in wanted if name not in libraries];
+        if (missing) then (yes)
+            :logging.error(f'Not under {root}: {', '.join(missing)}');
+            :sys.exit(1);
+        endif
+        :libraries = wanted;
+    endif
+    if (not libraries) then (yes)
+        :logging.error(f'No library directories under {root}');
+        :sys.exit(1);
+    endif
+    :output_dir = Path(params['output_dir']);
+    :output_dir.mkdir(parents=True, exist_ok=True);
+    :purpose_prefix = purpose_prefix_from(params['questions_pathname']);
+    -[#1971C2]-> calls;
+    :<b>purpose_prefix_from</b>(params['questions_pathname']); <<#DBE4FF>>
+    :requested = int(params['workers'] or os.cpu_count() or 1);
+    :workers = max(1, min(requested, len(libraries)));
+    :loader = 'libyaml' if YAML_LOADER is not yaml.SafeLoader else 'pure-Python yaml';
+    :logging.info(f'Consolidating {len(libraries)} libraries from {root} into\n{output_dir} ({workers} workers, {loader})');
+    :started = time.time();
+    :results: List[Dict] = [];
+    if (workers == 1) then (yes)
+        while (for library in libraries) is (each)
+            :results.append(consolidate_library(str(root), library, str(output_dir),\npurpose_prefix));
+            -[#1971C2]-> calls;
+            :<b>consolidate_library</b>(str(root), library, str(output_dir), purpose_prefix); <<#DBE4FF>>
+            :_log_library(results[-1]);
+            -[#1971C2]-> calls;
+            :<b>_log_library</b>(results[-1]); <<#DBE4FF>>
+        endwhile (done)
+    else (no)
+        partition #E3FAFC "with ProcessPoolExecutor(max_workers=workers) as pool" {
+            :futures = {pool.submit(consolidate_library, str(root), library, str(output_dir),\npurpose_prefix): library for library in libraries};
+            while (for future in as_completed(futures)) is (each)
+                switch (try)
+                case (try body)
+                    :stats = future.result();
+                case (except Exception as e)
+                    :stats = {'library': futures[future], 'error': str(e), 'records': 0};
+                    :logging.error(f'{stats['library']}: FAILED - {e}');
+                endswitch
+                :results.append(stats);
+                :_log_library(stats);
+                -[#1971C2]-> calls;
+                :<b>_log_library</b>(stats); <<#DBE4FF>>
+            endwhile (done)
+        }
+    endif
+    :results.sort(key=lambda s: s['library']);
+    :totals = {key: sum((s.get(key, 0) for s in results)) for key in COUNTERS};
+    :totals['failures'] = sum((len(s.get('failures', [])) for s in results));
+    :totals['seconds'] = round(time.time() - started, 1);
+    :manifest = {'root': str(root.resolve()), 'created':\ndatetime.now(timezone.utc).isoformat(timespec='seconds'), 'schema':\n'consolidate_outputs v1', 'totals': totals, 'libraries': results};
+    :(output_dir / 'manifest.json').write_text(json.dumps(manifest, indent=2,\nensure_ascii=False), encoding='utf-8');
+    :recovered = totals['recovered_reanalyzed'] + totals['recovered_code_only'];
+    :logging.info(f'Done: {totals['records']:,} records from {totals['files']:,}\nfiles in {len(results)} libraries, {totals['with_doc']:,} with documentation,\n{recovered:,} recovered from instruct, {totals['failures']} failures,\n{totals['output_bytes'] / 1000000000.0:.2f} GB written in {totals['seconds']}s.\nManifest: {output_dir / 'manifest.json'}');
+}
+partition #D0EBFF "function parse_args(argv: List[str])" {
+    :<b>def</b> parse_args; <<#D0EBFF>>
+    note right
+      <b>args</b>: argv
+      <b>returns</b>: {name: ' '.join(value).strip(''') if isinstance(value, list) else value for n...
+    end note
+    :parser = argparse.ArgumentParser(description='Fold a py2dataset output tree into\none JSONL per library.', allow_abbrev=False);
+    while (for (name, default, help_text) in CLI_OPTIONS) is (each)
+        if (isinstance(default, bool)) then (yes)
+            :parser.add_argument(f'--{name}', action='store_true', help=help_text);
+        else (no)
+            :parser.add_argument(f'--{name}', nargs='+', default=[default], metavar='VALUE',\nhelp=f'{help_text} Default: {default}' if default else help_text);
+        endif
+    endwhile (done)
+    :<b>return</b> {name: ' '.join(value).strip(''') if isinstance(value, list) else value for\nname, value in vars(parser.parse_args(argv[1:])).items()}; <<#B2F2BB>>
+}
+partition #D0EBFF "function purpose_prefix_from(questions_pathname: str)" {
+    :<b>def</b> purpose_prefix_from; <<#D0EBFF>>
+    note right
+      <b>args</b>: questions_pathname
+      <b>returns</b>: str(question['text']).split('{filename}')[0], DEFAULT_PURPOSE_PREFIX
+    end note
+    switch (try)
+    case (try body)
+        :questions = json.loads(Path(questions_pathname).read_text(encoding='utf-8'));
+        while (for question in questions) is (each)
+            if (question.get('id') == 'file_purpose') then (yes)
+                :<b>return</b> str(question['text']).split('{filename}')[0]; <<#B2F2BB>>
+            endif
+        endwhile (done)
+    case (except (OSError, ValueError, KeyError, AttributeError, TypeError))
+        :pass;
+    endswitch
+    :<b>return</b> DEFAULT_PURPOSE_PREFIX; <<#B2F2BB>>
+}
+partition #D0EBFF "function consolidate_library(root: str, library: str, output_dir: str, purpos..." {
+    :<b>def</b> consolidate_library; <<#D0EBFF>>
+    note right
+      <b>args</b>: root, library, output_dir, purpose_prefix
+      <b>returns</b>: stats
+    end note
+    :started = time.time();
+    :lib_dir = Path(root) / library;
+    :out_path = Path(output_dir) / f'{library}.jsonl.gz';
+    :stats: Dict[str, Any] = {'library': library, 'output': out_path.name};
+    :stats.update({key: 0 for key in COUNTERS});
+    :stats['failures'] = [];
+    :details_files = sorted(lib_dir.rglob('*.details.yaml'));
+    :stats['files'] = len(details_files);
+    partition #E3FAFC "with gzip.open(out_path, 'wt', encoding='utf-8', compresslevel=6) as out" {
+        while (for details_path in details_files) is (each)
+            :source_name = details_path.name[:-len('.details.yaml')];
+            :rel_path = (details_path.parent / source_name).relative_to(lib_dir).as_posix();
+            :instruct_path = details_path.with_name(f'{source_name}.instruct.json');
+            :rows: List[Dict] = [];
+            :source = 'details';
+            switch (try)
+            case (try body)
+                :details = load_details(details_path);
+                -[#1971C2]-> calls;
+                :<b>load_details</b>(details_path); <<#DBE4FF>>
+            case (except Exception as e)
+                :rows = read_instruct(instruct_path);
+                -[#1971C2]-> calls;
+                :<b>read_instruct</b>(instruct_path); <<#DBE4FF>>
+                :details, source = recover_from_instruct(rows, purpose_prefix);
+                -[#1971C2]-> calls;
+                :<b>recover_from_instruct</b>(rows, purpose_prefix); <<#DBE4FF>>
+                if (details is None) then (yes)
+                    :stats['failures'].append({'path': rel_path, 'error':\nstr(e).splitlines()[0][:200]});
+                    :continue;
+                endif
+            endswitch
+            :file_info = details.get('file_info') or {};
+            if (not str(file_info.get('purpose') or '').strip() and (not rows)) then (yes)
+                :rows = read_instruct(instruct_path);
+                -[#1971C2]-> calls;
+                :<b>read_instruct</b>(instruct_path); <<#DBE4FF>>
+            endif
+            :doc = find_doc(file_info, rows, purpose_prefix);
+            -[#1971C2]-> calls;
+            :<b>find_doc</b>(file_info, rows, purpose_prefix); <<#DBE4FF>>
+            :record = build_record(library, rel_path, details, doc, source);
+            -[#1971C2]-> calls;
+            :<b>build_record</b>(library, rel_path, details, doc, source); <<#DBE4FF>>
+            :summary_puml = details_path.with_name(f'{source_name}.summary.puml');
+            if (summary_puml.is_file()) then (yes)
+                :record['summary_puml'] = summary_puml.read_text(encoding='utf-8');
+            endif
+            :out.write(json.dumps(record, ensure_ascii=False) + '\n');
+            :stats['records'] += 1;
+            :stats[{'details': 'from_details', 'instruct+reanalysis': 'recovered_reanalyzed',\n'instruct': 'recovered_code_only'}[source]] += 1;
+            :stats['with_doc'] += bool(doc);
+            :stats['functions'] += len(record['functions']);
+            :stats['classes'] += len(record['classes']);
+            :stats['methods'] += sum((len(c['methods']) for c in record['classes']));
+            :stats['code_bytes'] += len(record['code'].encode('utf-8'));
+            :stats['doc_chars'] += len(doc);
+        endwhile (done)
+    }
+    :stats['output_bytes'] = out_path.stat().st_size;
+    :stats['seconds'] = round(time.time() - started, 1);
+    :<b>return</b> stats; <<#B2F2BB>>
+}
+partition #D0EBFF "function load_details(path: Path)" {
+    :<b>def</b> load_details; <<#D0EBFF>>
+    note right
+      <b>args</b>: path
+      <b>returns</b>: details
+    end note
+    :raw = path.read_bytes();
+    switch (try)
+    case (try body)
+        :text = raw.decode('utf-8');
+    case (except UnicodeDecodeError)
+        :text = raw.decode('cp1252', errors='replace');
+    endswitch
+    :details = yaml.load(text, Loader=YAML_LOADER);
+    if (not isinstance(details, dict) or 'file_info' not in details) then (yes)
+        :raise ValueError('no file_info mapping'); <<#FFC9C9>>
+    endif
+    :<b>return</b> details; <<#B2F2BB>>
+}
+partition #D0EBFF "function read_instruct(instruct_path: Path)" {
+    :<b>def</b> read_instruct; <<#D0EBFF>>
+    note right
+      <b>args</b>: instruct_path
+      <b>returns</b>: [], [row for row in rows if isinstance(row, dict)]
+    end note
+    if (not instruct_path.is_file()) then (yes)
+        :<b>return</b> []; <<#B2F2BB>>
+    endif
+    switch (try)
+    case (try body)
+        :rows = json.loads(instruct_path.read_text(encoding='utf-8'));
+    case (except (OSError, ValueError))
+        :<b>return</b> []; <<#B2F2BB>>
+    endswitch
+    if (not isinstance(rows, list)) then (yes)
+        :<b>return</b> []; <<#B2F2BB>>
+    endif
+    :<b>return</b> [row for row in rows if isinstance(row, dict)]; <<#B2F2BB>>
+}
+partition #D0EBFF "function recover_from_instruct(rows: List[Dict], purpose_prefix: str)" {
+    :<b>def</b> recover_from_instruct; <<#D0EBFF>>
+    note right
+      <b>args</b>: rows, purpose_prefix
+      <b>returns</b>: (None, ''), (details, source)
+    end note
+    :longest = max((as_text(row.get('input')) for row in rows), key=len, default='');
+    -[#1971C2]-> calls;
+    :<b>as_text</b>(row.get('input')); <<#DBE4FF>>
+    :code = strip_fence(longest);
+    -[#1971C2]-> calls;
+    :<b>strip_fence</b>(longest); <<#DBE4FF>>
+    if (not code.strip()) then (yes)
+        :<b>return</b> (None, ''); <<#B2F2BB>>
+    endif
+    :details = reanalyze(code);
+    -[#1971C2]-> calls;
+    :<b>reanalyze</b>(code); <<#DBE4FF>>
+    :source = 'instruct+reanalysis' if details else 'instruct';
+    :details = details or {'file_info': {}, 'functions': {}, 'classes': {}};
+    :details['file_info']['file_code'] = code;
+    :details['file_info']['purpose'] = find_doc({}, rows, purpose_prefix);
+    -[#1971C2]-> calls;
+    :<b>find_doc</b>({}, rows, purpose_prefix); <<#DBE4FF>>
+    :<b>return</b> (details, source); <<#B2F2BB>>
+}
+partition #D0EBFF "function as_text(value: Any)" {
+    :<b>def</b> as_text; <<#D0EBFF>>
+    note right
+      <b>args</b>: value
+      <b>returns</b>: value if isinstance(value, str) else '' if value is None else str(value)
+    end note
+    :<b>return</b> value if isinstance(value, str) else '' if value is None else str(value); <<#B2F2BB>>
+}
+partition #D0EBFF "function strip_fence(text: str)" {
+    :<b>def</b> strip_fence; <<#D0EBFF>>
+    note right
+      <b>args</b>: text
+      <b>returns</b>: text
+    end note
+    if (text.startswith('```')) then (yes)
+        :newline = text.find('\n');
+        :text = text[newline + 1:] if newline != -1 else '';
+        if (text.endswith('\n```')) then (yes)
+            :text = text[:-len('\n```')];
+        elseif (text.endswith('```')) then (yes)
+            :text = text[:-len('```')];
+        endif
+    endif
+    :<b>return</b> text; <<#B2F2BB>>
+}
+partition #D0EBFF "function reanalyze(code: str)" {
+    :<b>def</b> reanalyze; <<#D0EBFF>>
+    note right
+      <b>args</b>: code
+      <b>returns</b>: None, {'file_info': {'file_dependencies': visitor.file_info['file_dependencie...
+    end note
+    :module = _analyzer();
+    -[#1971C2]-> calls;
+    :<b>_analyzer</b>(); <<#DBE4FF>>
+    if (module is None) then (yes)
+        :<b>return</b> None; <<#B2F2BB>>
+    endif
+    switch (try)
+    case (try body)
+        :tree = ast.parse(code);
+        :visitor = module.CodeVisitor(code, tree);
+        :visitor.analyze();
+        :graph = module.code_graph(visitor.file_info['file_summary'],\nmodule.CallResolver(visitor.functions, visitor.classes));
+    case (except Exception)
+        :<b>return</b> None; <<#B2F2BB>>
+    endswitch
+    :<b>return</b> {'file_info': {'file_dependencies': visitor.file_info['file_dependencies'],\n'file_constants': visitor.file_info['file_constants'], 'entire_code_graph':\ngraph}, 'functions': visitor.functions, 'classes': visitor.classes}; <<#B2F2BB>>
+}
+partition #D0EBFF "function _analyzer()" {
+    :<b>def</b> _analyzer; <<#D0EBFF>>
+    note right
+      <b>returns</b>: _ANALYZER or None
+    end note
+    :global _ANALYZER;
+    if (_ANALYZER is None) then (yes)
+        :sys.path.insert(0, str(Path(~__file~__).resolve().parent));
+        switch (try)
+        case (try body)
+            :import py2dataset;
+            :_ANALYZER = py2dataset;
+        case (except Exception)
+            :_ANALYZER = False;
+        endswitch
+    endif
+    :<b>return</b> _ANALYZER or None; <<#B2F2BB>>
+}
+partition #D0EBFF "function find_doc(file_info: Dict, rows: List[Dict], purpose_prefix: str)" {
+    :<b>def</b> find_doc; <<#D0EBFF>>
+    note right
+      <b>args</b>: file_info, rows, purpose_prefix
+      <b>returns</b>: doc.strip(), as_text(row.get('output')).strip(), ''
+    end note
+    :doc = file_info.get('purpose');
+    if (isinstance(doc, str) and doc.strip()) then (yes)
+        :<b>return</b> doc.strip(); <<#B2F2BB>>
+    endif
+    while (for row in rows) is (each)
+        -[#1971C2]-> calls;
+        :<b>as_text</b>(row.get('instruction')); <<#DBE4FF>>
+        if (as_text(row.get('instruction')).startswith(purpose_prefix)) then (yes)
+            -[#1971C2]-> calls;
+            :<b>as_text</b>(row.get('output')); <<#DBE4FF>>
+            :<b>return</b> as_text(row.get('output')).strip(); <<#B2F2BB>>
+        endif
+    endwhile (done)
+    :<b>return</b> ''; <<#B2F2BB>>
+}
+partition #D0EBFF "function build_record(library: str, rel_path: str, details: Dict, doc: str, s..." {
+    :<b>def</b> build_record; <<#D0EBFF>>
+    note right
+      <b>args</b>: library, rel_path, details, doc, source
+      <b>returns</b>: {'library': library, 'path': rel_path, 'sha1': hashlib.sha1(code.encode('utf-...
+    end note
+    :file_info = details.get('file_info') or {};
+    :code = as_text(file_info.get('file_code'));
+    -[#1971C2]-> calls;
+    :<b>as_text</b>(file_info.get('file_code')); <<#DBE4FF>>
+    :graph = file_info.get('entire_code_graph') or {};
+    -[#1971C2]-> calls;
+    :<b>as_list</b>(file_info.get('file_dependencies')); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>member_record</b>(name, 'function', info); <<#DBE4FF>>
+    -[#1971C2]-> calls;
+    :<b>class_record</b>(name, info); <<#DBE4FF>>
+    :<b>return</b> {'library': library, 'path': rel_path, 'sha1':\nhashlib.sha1(code.encode('utf-8')).hexdigest(), 'source': source, 'code': code,\n'doc': doc, 'dependencies': as_list(file_info.get('file_dependencies')),\n'constants': as_list(file_info.get('file_constants')), 'functions':\n[member_record(name, 'function', info) for name, info in\n(details.get('functions') or {}).items() if isinstance(info, dict)], 'classes':\n[class_record(name, info) for name, info in (details.get('classes') or\n{}).items() if isinstance(info, dict)], 'call_graph': {'nodes':\nlist(graph.get('nodes') or []), 'edges': list(graph.get('edges') or [])}}; <<#B2F2BB>>
+}
+partition #D0EBFF "function as_list(value: Any)" {
+    :<b>def</b> as_list; <<#D0EBFF>>
+    note right
+      <b>args</b>: value
+      <b>returns</b>: [], list(value), list(parsed), [text] if text else [], [value]
+    end note
+    if (value is None) then (yes)
+        :<b>return</b> []; <<#B2F2BB>>
+    endif
+    if (isinstance(value, (list, tuple))) then (yes)
+        :<b>return</b> list(value); <<#B2F2BB>>
+    endif
+    if (isinstance(value, str)) then (yes)
+        :text = value.strip();
+        if (text.startswith('[') and text.endswith(']')) then (yes)
+            switch (try)
+            case (try body)
+                :parsed = ast.literal_eval(text);
+                if (isinstance(parsed, (list, tuple))) then (yes)
+                    :<b>return</b> list(parsed); <<#B2F2BB>>
+                endif
+            case (except (ValueError, SyntaxError))
+                :pass;
+            endswitch
+        endif
+        :<b>return</b> [text] if text else []; <<#B2F2BB>>
+    endif
+    :<b>return</b> [value]; <<#B2F2BB>>
+}
+partition #D0EBFF "function member_record(name: str, prefix: str, info: Dict)" {
+    :<b>def</b> member_record; <<#D0EBFF>>
+    note right
+      <b>args</b>: name, prefix, info
+      <b>returns</b>: record
+    end note
+    :record: Dict[str, Any] = {'name': name};
+    while (for field in MEMBER_FIELDS) is (each)
+        :value = info.get(f'{prefix}_{field}');
+        if (field == 'call_inputs') then (yes)
+            :record[field] = as_dict(value);
+            -[#1971C2]-> calls;
+            :<b>as_dict</b>(value); <<#DBE4FF>>
+        elseif (field in ('docstring', 'code')) then (yes)
+            :record[field] = as_text(value);
+            -[#1971C2]-> calls;
+            :<b>as_text</b>(value); <<#DBE4FF>>
+        else (no)
+            :record[field] = as_list(value);
+            -[#1971C2]-> calls;
+            :<b>as_list</b>(value); <<#DBE4FF>>
+        endif
+    endwhile (done)
+    :<b>return</b> record; <<#B2F2BB>>
+}
+partition #D0EBFF "function as_dict(value: Any)" {
+    :<b>def</b> as_dict; <<#D0EBFF>>
+    note right
+      <b>args</b>: value
+      <b>returns</b>: value, parsed, {}
+    end note
+    if (isinstance(value, dict)) then (yes)
+        :<b>return</b> value; <<#B2F2BB>>
+    endif
+    if (isinstance(value, str) and value.strip().startswith('{')) then (yes)
+        switch (try)
+        case (try body)
+            :parsed = ast.literal_eval(value.strip());
+            if (isinstance(parsed, dict)) then (yes)
+                :<b>return</b> parsed; <<#B2F2BB>>
+            endif
+        case (except (ValueError, SyntaxError))
+            :pass;
+        endswitch
+    endif
+    :<b>return</b> {}; <<#B2F2BB>>
+}
+partition #D0EBFF "function class_record(name: str, info: Dict)" {
+    :<b>def</b> class_record; <<#D0EBFF>>
+    note right
+      <b>args</b>: name, info
+      <b>returns</b>: record
+    end note
+    :record = member_record(name, 'class', info);
+    -[#1971C2]-> calls;
+    :<b>member_record</b>(name, 'class', info); <<#DBE4FF>>
+    while (for field in ('inputs', 'defaults')) is (each)
+        :record.pop(field, None);
+    endwhile (done)
+    :record['bases'] = as_list(info.get('class_inheritance'));
+    -[#1971C2]-> calls;
+    :<b>as_list</b>(info.get('class_inheritance')); <<#DBE4FF>>
+    :record['attributes'] = as_list(info.get('class_attributes'));
+    -[#1971C2]-> calls;
+    :<b>as_list</b>(info.get('class_attributes')); <<#DBE4FF>>
+    :record['methods'] = [member_record(key[len('class_method_'):], 'method',\nmethod_info) for key, method_info in info.items() if\nkey.startswith('class_method_') and isinstance(method_info, dict)];
+    -[#1971C2]-> calls;
+    :<b>member_record</b>(key[len('class_method_'):], 'method', method_info); <<#DBE4FF>>
+    :<b>return</b> record; <<#B2F2BB>>
+}
+partition #D0EBFF "function _log_library(stats: Dict)" {
+    :<b>def</b> _log_library; <<#D0EBFF>>
+    note right
+      <b>args</b>: stats
+      <b>returns</b>: None
+    end note
+    if ('error' in stats) then (yes)
+        :<b>return</b>; <<#B2F2BB>>
+    endif
+    :recovered = stats['recovered_reanalyzed'] + stats['recovered_code_only'];
+    :logging.info(f'{stats['library']}: {stats['records']}/{stats['files']} files,\n{stats['with_doc']} with doc, {stats['functions'] + stats['methods']}\nfunctions+methods, {stats['classes']} classes, {stats['output_bytes'] /\n1000000.0:.1f} MB, {stats['seconds']}s' + (f', {recovered} recovered from\ninstruct' if recovered else '') + (f', {len(stats['failures'])} FAILED' if\nstats['failures'] else ''));
+}
+stop
+@enduml
