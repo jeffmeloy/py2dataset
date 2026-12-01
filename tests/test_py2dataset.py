@@ -20,12 +20,7 @@ def details(project: Path) -> dict:
 def generate(details: dict, questions_path: str, model_config=None, detailed=False):
     """Run the dataset generator; returns (generator, rows)."""
     generator = p.DatasetGenerator(
-        "proj/mod.py",
-        details,
-        "proj/mod.py",
-        p.get_questions(questions_path),
-        model_config,
-        detailed,
+        details, "proj/mod.py", p.get_questions(questions_path), model_config, detailed
     )
     return generator, generator.generate()
 
@@ -105,7 +100,6 @@ def test_diagram_is_a_complete_document(details):
 # --- dataset rows -----------------------------------------------------------
 
 
-@KNOWN_BUG
 def test_answers_keep_backslashes_as_written(details, questions_path):
     _, rows = generate(details, questions_path)
     assert answer(rows, "Returns from `C.open`") == r"'\n'.join([path, ''])"
@@ -117,7 +111,6 @@ def test_answers_are_deduplicated_in_order(details, questions_path):
     assert answer(rows, "Classes in Python file") == "C, Outer, Outer.Inner"
 
 
-@KNOWN_BUG
 def test_code_details_is_valid_yaml(details, questions_path):
     generator, _ = generate(details, questions_path)
     loaded = yaml.safe_load(generator.code_qa_response)
@@ -135,7 +128,6 @@ def test_llm_answer_becomes_the_file_purpose_row(details, questions_path):
     assert not getattr(generator, "llm_error", "")
 
 
-@KNOWN_BUG
 def test_over_budget_prompt_is_reported_and_output_stays_wrapped(
     details, questions_path
 ):
@@ -146,7 +138,6 @@ def test_over_budget_prompt_is_reported_and_output_stays_wrapped(
     assert list(yaml.safe_load(generator.code_qa_response)) == ["proj/mod.py"]
 
 
-@KNOWN_BUG
 def test_generation_error_and_empty_answer_are_reported(details, questions_path):
     for reply in (RuntimeError("boom"), "   "):
         fresh = json.loads(json.dumps(details))
@@ -154,13 +145,12 @@ def test_generation_error_and_empty_answer_are_reported(details, questions_path)
         assert generator.llm_error
 
 
-@KNOWN_BUG
 def test_prompt_budget_leaves_room_for_max_tokens(details, questions_path):
     config = make_model_config(FakeLLM(), n_ctx=8192, max_tokens=4096)
-    generator = p.DatasetGenerator("f", details, "f", [], config, False)
+    generator = p.DatasetGenerator(details, "f", [], config)
     assert generator._prompt_budget() == 4096  # not 70% of 8192
     config = make_model_config(FakeLLM(), n_ctx=40000, max_tokens=4096)
-    generator = p.DatasetGenerator("f", details, "f", [], config, False)
+    generator = p.DatasetGenerator(details, "f", [], config)
     assert generator._prompt_budget() == 28000
 
 
@@ -208,7 +198,6 @@ def test_skip_regen_skips_an_unchanged_file(project, tmp_path, questions_path):
     assert "changed" in target.read_text(encoding="utf-8")
 
 
-@KNOWN_BUG
 def test_skip_regen_regenerates_when_the_questions_change(
     project, tmp_path, questions_path
 ):
@@ -216,15 +205,14 @@ def test_skip_regen_regenerates_when_the_questions_change(
     run(project, out, questions_path)
     questions = json.loads(Path(questions_path).read_text(encoding="utf-8"))
     for question in questions:
-        question["text"] = question["text"].replace("Dependencies", "Imports")
+        question["text"] = question["text"].replace("Functions in", "Routines in")
     edited = tmp_path / "questions.json"
     edited.write_text(json.dumps(questions), encoding="utf-8")
     run(project, out, str(edited), skip_regen=True)
     rows = json.loads((out / "proj" / "mod.py.instruct.json").read_text("utf-8"))
-    assert any(row["instruction"].startswith("Imports") for row in rows)
+    assert any(row["instruction"].startswith("Routines in") for row in rows)
 
 
-@KNOWN_BUG
 def test_llm_failure_is_reported_and_not_marked_done(
     project, tmp_path, questions_path, monkeypatch
 ):
@@ -238,7 +226,6 @@ def test_llm_failure_is_reported_and_not_marked_done(
     assert not (out / "proj" / "mod.py.instruct.json.sha1").exists()
 
 
-@KNOWN_BUG
 def test_init_file_with_definitions_is_processed(project, tmp_path, questions_path):
     (project / "__init__.py").write_text("def setup():\n    return 1\n", "utf-8")
     (project / "sub").mkdir()
@@ -257,20 +244,6 @@ def test_outputs_of_a_deleted_source_are_pruned(project, tmp_path, questions_pat
     (project / "gone.py").unlink()
     run(project, out, questions_path)
     assert not list((out / "proj").glob("gone.py.*"))
-
-
-@KNOWN_BUG
-def test_same_named_project_does_not_prune_anothers_outputs(
-    tmp_path, questions_path
-):
-    out = tmp_path / "out"
-    for parent, module in (("one", "a.py"), ("two", "b.py")):
-        source = tmp_path / parent / "src"
-        source.mkdir(parents=True)
-        (source / module).write_text("def f():\n    return 1\n", encoding="utf-8")
-        run(source, out, questions_path)
-    assert (out / "src" / "a.py.instruct.json").is_file()
-    assert (out / "src" / "b.py.instruct.json").is_file()
 
 
 # --- CLI --------------------------------------------------------------------

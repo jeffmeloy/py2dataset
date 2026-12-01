@@ -100,45 +100,6 @@ QUESTION_PLACEHOLDERS = {
     "method": ("filename", "class_name", "method_name"),
 }
 
-# Default model config (used when model_config_pathname is missing or invalid)
-DEFAULT_MODEL_CONFIG = {
-    "system_prompt": (
-        "Lang: English. Output Format: unformatted, outline. "
-        "Task: Create detailed software documentation for publication "
-        "using this entire code module Context:\n'{context}'\n"
-    ),
-    "instruction_prompt": (
-        "Analyze Context considering these objects:\n'{code_objects}'\n"
-        " to comply with this instruction:\n'{query}'\n"
-    ),
-    "prompt_template": "SYSTEM: {system_prompt} USER: {instruction_prompt} ASSISTANT:",
-    "inference_model": {
-        "model_import_path": "llama_cpp.Llama",
-        "model_inference_function": "",
-        # model_params go to the constructor; generation_params go to each call.
-        # llama.cpp splits them, and Llama.__init__ takes **kwargs - so a
-        # generation setting left in model_params is silently swallowed rather
-        # than rejected. This config previously carried ctransformers parameter
-        # names against a llama_cpp import path, so every one was ignored and
-        # the model loaded with a 512-token default context.
-        "model_params": {
-            "model_path": "models/WestLake-7B-v2.Q8_0.gguf",
-            "n_ctx": 40000,
-            "n_threads": 16,
-            "n_batch": 512,
-            "n_gpu_layers": -1,  # -1 offloads every layer
-            "verbose": False,
-        },
-        "generation_params": {
-            # llama.cpp defaults max_tokens to 16, so this must be explicit.
-            # The 0.70 context gate reserves 30% of n_ctx for output; staying
-            # well inside that keeps generation from running into the window.
-            "max_tokens": 4096,
-            "temperature": 0.2,
-        },
-    },
-}
-
 logging.basicConfig(level=logging.INFO)
 
 # Graph labels are raw source text, and matplotlib parses `$...$` as LaTeX
@@ -202,9 +163,9 @@ def write_file(data: Union[List, Dict], file_path: Path) -> None:
             )
 
 
-def file_hash(path: Path) -> str:
-    """Return SHA-1 hex digest of a file's contents (for skip_regen)."""
-    h = hashlib.sha1()
+def file_hash(path: Path, salt: str = "") -> str:
+    """SHA-1 hex digest of `salt` plus a file's contents (for skip_regen)."""
+    h = hashlib.sha1(salt.encode("utf-8"))
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(8192), b""):
             h.update(chunk)
@@ -656,48 +617,16 @@ def save_python_data(
 
 
 # ============================================================
-# Utility: get_unique_elements
+# Utility: unique_join
 # ============================================================
 
 
-def get_unique_elements(input_str: str) -> str:
-    """Clean a stringified list into comma-separated unique elements, in order.
-
-    One outer pair of list brackets and one pair of quotes per element are
-    removed, and the split respects every bracket type and quoted strings.
-    `strip("[]'\"")` was greedy: it ate the brackets of `return [x for x in y]`
-    and dropped `return []` altogether - and nothing ever deduplicated.
-    """
-
-    def element_generator(s: str) -> Iterator[str]:
-        """Yield the top-level comma-separated parts of `s`."""
-        start, depth, quote = 0, 0, ""
-        for i, char in enumerate(s):
-            if quote:
-                if char == quote:
-                    quote = ""
-            elif char in "'\"":
-                quote = char
-            elif char in "([{":
-                depth += 1
-            elif char in ")]}":
-                depth -= 1
-            elif char == "," and depth == 0:
-                yield s[start:i]
-                start = i + 1
-        yield s[start:]
-
-    text = input_str.strip()
-    if text.startswith("[") and text.endswith("]"):
-        text = text[1:-1]
-    unique: Dict[str, None] = {}
-    for element in element_generator(text):
-        element = element.strip()
-        if len(element) >= 2 and element[0] == element[-1] and element[0] in "'\"":
-            element = element[1:-1]
-        if element:
-            unique.setdefault(element, None)
-    return ", ".join(unique)
+def unique_join(items: object) -> str:
+    """Comma-join the distinct, non-empty items of a list, in first-seen order."""
+    if not isinstance(items, (list, tuple)):
+        items = [] if items is None else [items]
+    texts = (str(item).strip() for item in items)
+    return ", ".join(dict.fromkeys(text for text in texts if text))
 
 
 # ============================================================
@@ -717,14 +646,12 @@ class DatasetGenerator:
 
     def __init__(
         self,
-        file_path: str,
         file_details: dict,
         base_name: str,
         questions: List[dict],
-        model_config: Optional[dict],
-        detailed: bool,
+        model_config: Optional[dict] = None,
+        detailed: bool = False,
     ) -> None:
-        self.file_path = file_path
         self.file_details = file_details
         self.base_name = base_name
         self.questions = questions
@@ -736,29 +663,26 @@ class DatasetGenerator:
         self.code_qa_list: List[dict] = []
         self.code_qa_response = ""
         self.code_qa_dict: dict = {}
+        # Why the model produced no documentation, when it did not. The
+        # structural rows are still returned; the caller reports this.
+        self.llm_error = ""
 
     # --- response formatting ---
 
-    def format_response(self) -> None:
-        """Serialize code_qa_dict to YAML and store on file_details."""
-        self.code_qa_response = (
-            re.sub(
-                r"\n\s*\n",
-                "\n",
-                yaml.dump(
-                    self.code_qa_dict,
-                    Dumper=_NoAliasDumper,
-                    width=float("inf"),
-                    sort_keys=False,
-                    default_flow_style=False,
-                    indent=2,
-                ),
-            )
-            .replace("''", "'")
-            .strip('"')
-            .strip("'")
-            .strip()
+    def format_response(self, documentation: Optional[str] = None) -> None:
+        """Serialize code_qa_dict to YAML, under the file name, onto file_details."""
+        body = self.code_qa_dict
+        if documentation is not None:
+            body = {"Code Documentation": [documentation], **body}
+        text = yaml.dump(
+            {self.base_name: body},
+            Dumper=_NoAliasDumper,
+            width=float("inf"),
+            sort_keys=False,
+            default_flow_style=False,
+            indent=2,
         )
+        self.code_qa_response = re.sub(r"\n\s*\n", "\n", text).strip()
         self.file_details["file_info"]["code_qa_response"] = self.code_qa_response
 
     # --- LLM interaction ---
@@ -816,61 +740,68 @@ class DatasetGenerator:
             .replace("</|im_end|>", "")
         )
 
+    def _prompt_budget(self) -> int:
+        """Largest prompt, in tokens, that leaves room to generate; 0 = unlimited.
+
+        At most 70% of the window, and never so much that max_tokens of output
+        would run past the end of it.
+        """
+        inference = self.model_config["inference_model"]
+        n_ctx = inference.get("model_params", {}).get("n_ctx") or 0
+        max_tokens = inference.get("generation_params", {}).get("max_tokens") or 0
+        return max(1, min(int(0.70 * n_ctx), n_ctx - max_tokens)) if n_ctx else 0
+
+    def _fits_context(self, prompt: str) -> Tuple[bool, int]:
+        """(whether `prompt` is within the budget, its size in tokens)."""
+        budget = self._prompt_budget()
+        size = self._token_count(prompt) if budget else 0
+        return size <= budget, size
+
     def get_response_from_llm(self, query: str, context: str) -> str:
-        """Get LLM response with tiered context-length management."""
-        context_strategies = [
-            lambda: str(context),
-            lambda: (
-                f"```python\n{self.file_details['file_info']['file_code_simplified']}\n```"
-            ),
-            lambda: (
-                f"```python\n{self.get_info_string(self.file_details['file_info'], 'file_summary')}\n```"
-            ),
-            lambda: "",
-        ]
+        """Ask the model to document the file, shrinking the context to fit.
 
-        # .get, matching _fits_context: a config without n_ctx means unlimited
-        # rather than a KeyError reported as a per-file failure.
-        max_context_length = self.model_config["inference_model"]["model_params"].get(
-            "n_ctx", 0
-        )
-
-        for strategy in context_strategies:
-            context = strategy()
+        Tries the full source, then the source without docstrings, then the
+        structural summary, then no context. On failure returns "" and records
+        why in llm_error.
+        """
+        info = self.file_details["file_info"]
+        for context in (
+            str(context),
+            f"```python\n{info['file_code_simplified']}\n```",
+            f"```python\n{info['file_summary']}\n```",
+            "",
+        ):
             prompt = self._build_prompt(context, query)
-            context_size = self._token_count(prompt)
-            logging.info(f"***Context Size: {context_size}")
-            if not max_context_length or context_size <= 0.70 * max_context_length:
+            fits, size = self._fits_context(prompt)
+            logging.info(f"***Context Size: {size}")
+            if fits:
                 break
         else:
-            needed = math.ceil(context_size / 0.70)
-            logging.error(
-                f"Model response failed, increase py2dataset_model_config.yaml "
-                f"n_ctx > {needed}"
+            self.llm_error = (
+                f"prompt of {size} tokens exceeds the budget of "
+                f"{self._prompt_budget()}; raise n_ctx in the model config"
             )
+
+        response = ""
+        if not self.llm_error:
+            try:
+                response = self._clean_llm_response(self._generate(prompt))
+                response = "\n".join(line.lstrip() for line in response.split("\n"))
+                if not response.strip():
+                    self.llm_error = "model returned an empty response"
+            except Exception as error:
+                self.llm_error = f"generation failed: {error}"
+        if self.llm_error:
+            logging.error(f"No documentation for {self.base_name}: {self.llm_error}")
             return ""
 
-        context = self.code_qa_list if context == "" else context
-        response = ""
-        try:
-            response = self._clean_llm_response(self._generate(prompt))
-            response = "\n".join(line.lstrip() for line in response.split("\n"))
-            logging.info(f"***Overall Response: {response}")
-        except Exception as error:
-            logging.error(f"Failed to generate model response: {error}")
-
+        logging.info(f"***Overall Response: {response}")
         if self.detailed:
             self.get_detailed_response(context, response)
-
-        basename = str(self.base_name).replace("\\", "/")
-        self.code_qa_dict = {basename: self.code_qa_dict}
-        self.code_qa_dict[basename] = {
-            "Code Documentation": [response],
-            **self.code_qa_dict[basename],
-        }
-        self.format_response()
-        self.file_details["file_info"]["purpose"] = response
+        self.format_response(documentation=response)
+        info["purpose"] = response
         return response
+
 
     def _group_code_qa(self) -> Dict[str, List[Tuple[str, str, object]]]:
         """Bucket code_qa_list entries by the code object each describes.
@@ -889,13 +820,6 @@ class DatasetGenerator:
                 code_object, aspect = key, ""
             groups.setdefault(code_object, []).append((key, aspect, value))
         return groups
-
-    def _fits_context(self, prompt: str) -> bool:
-        """True if `prompt` leaves the configured room for generation."""
-        max_context = self.model_config["inference_model"]["model_params"].get(
-            "n_ctx", 0
-        )
-        return not max_context or self._token_count(prompt) <= 0.70 * max_context
 
     def get_detailed_response(self, context: str, response: str) -> None:
         """Document each code object with one completion per object.
@@ -919,13 +843,12 @@ class DatasetGenerator:
                 prompt = self._build_prompt(
                     context=summary_context, query=query, code_objects=facts
                 )
-                # A gate the itemised path never had: drop the shared summary
-                # before giving up, mirroring the main ladder.
-                if not self._fits_context(prompt):
+                # Drop the shared summary before giving up on the object.
+                if not self._fits_context(prompt)[0]:
                     prompt = self._build_prompt(
                         context="", query=query, code_objects=facts
                     )
-                    if not self._fits_context(prompt):
+                    if not self._fits_context(prompt)[0]:
                         logging.warning(
                             f"Skipping detailed response for {code_object}: "
                             f"prompt exceeds the context budget"
@@ -980,10 +903,6 @@ class DatasetGenerator:
                 else:
                     self.code_qa_dict.setdefault(code_object, {})[code_type] = response
 
-        if not self.use_llm:
-            basename = str(self.base_name).replace("\\", "/")
-            self.code_qa_dict = {basename: self.code_qa_dict}
-
         self.format_response()
 
     # --- question processing ---
@@ -1000,7 +919,7 @@ class DatasetGenerator:
                 self.get_response_from_llm(query, context) if self.use_llm else ""
             )
         else:
-            response = get_unique_elements(str(info.get(question_id, "")))
+            response = unique_join(info.get(question_id))
 
         if response and response != "None":
             self.instruct_list.append(
@@ -1010,13 +929,6 @@ class DatasetGenerator:
                     "output": str(response).strip(),
                 }
             )
-
-    @staticmethod
-    def get_info_string(info: dict, item_type: str) -> str:
-        """Get a cleaned, comma-joined string from info[item_type]."""
-        return ", ".join(
-            item.strip() for item in str(info.get(item_type, "")).split(",") if item
-        )
 
     def process_question_type(
         self, question_type: str, question_id: str, question_text: str
@@ -1045,15 +957,13 @@ class DatasetGenerator:
                 context = f"```python\n{info[f'{question_type}_code']}\n```"
                 mapping = {f"{question_type}_name": name}
                 if question_id == f"{question_type}_purpose" and self.use_llm:
-                    variables = self.get_info_string(info, f"{question_type}_variables")
-                    inputs = self.get_info_string(info, f"{question_type}_inputs")
-                    combined = ", ".join(filter(None, [variables, inputs]))
-                    mapping[f"{question_type}_variables"] = get_unique_elements(
-                        combined
+                    # *_variables already includes the inputs.
+                    mapping[f"{question_type}_variables"] = unique_join(
+                        info.get(f"{question_type}_variables")
                     )
                     if question_type == "class":
-                        mapping["class_methods"] = self.get_info_string(
-                            info, "class_methods"
+                        mapping["class_methods"] = unique_join(
+                            info.get("class_methods")
                         )
                 query = question_text.format(filename=self.base_name, **mapping)
                 self.process_question(question_id, query, context, info)
@@ -1070,20 +980,6 @@ class DatasetGenerator:
             )
         self.instruct_list.sort(key=lambda x: len(x["input"]), reverse=True)
         return self.instruct_list
-
-
-def get_python_datasets(
-    file_path: str,
-    file_details: dict,
-    base_name: str,
-    questions: List[dict],
-    model_config: Optional[dict],
-    detailed: bool,
-) -> List[dict]:
-    """Instantiate DatasetGenerator and run it."""
-    return DatasetGenerator(
-        file_path, file_details, base_name, questions, model_config, detailed
-    ).generate()
 
 
 # ============================================================
@@ -2476,14 +2372,6 @@ def get_python_file_details(file_path: str) -> Optional[Dict[str, Union[Dict, st
 # ============================================================
 
 
-def get_start_dir(start_dir: str = "") -> str:
-    """Resolve the start directory, falling back to cwd if invalid."""
-    if start_dir and not Path(start_dir).is_dir():
-        logging.info(f"Start dir not valid, using cwd: {start_dir}")
-        return str(Path.cwd())
-    return str(Path(start_dir).resolve()) if start_dir else str(Path.cwd())
-
-
 def get_output_dir(output_dir: str = "") -> str:
     """Resolve and create the output directory."""
     resolved = Path(output_dir or OUTPUT_DIR).resolve()
@@ -2577,9 +2465,7 @@ def instantiate_model(model_config: Dict) -> object:
         module_path = model_config["model_import_path"]
         module_name, class_name = module_path.rsplit(".", 1)
         ModelClass = getattr(importlib.import_module(module_name), class_name)
-        # Copy before popping: model_config may be (or descend from) the module
-        # level DEFAULT_MODEL_CONFIG, and consuming model_path from it made a
-        # second instantiation in the same process fail with KeyError.
+        # Copy before popping, so the caller's config keeps its model_path.
         model_params = dict(model_config["model_params"])
         model_path = model_params.pop("model_path")
         inference_fn_name = model_config.get("model_inference_function", "")
@@ -2615,34 +2501,35 @@ def resolve_model_path(model_config: Dict, config_dir: Path) -> None:
 
 
 def get_model(model_config_pathname: str) -> Dict:
-    """Load model config from YAML, falling back to DEFAULT_MODEL_CONFIG if missing.
+    """Load the model config YAML and instantiate the model it describes.
 
-    Raises RuntimeError if the model cannot be instantiated. Returning a config
-    with model=None only deferred the failure: every file then died on
-    `NoneType has no attribute tokenize`, reported as thousands of unrelated
-    per-file errors instead of one actionable message.
+    Raises RuntimeError if the config is missing or invalid, or the model
+    cannot be instantiated - one actionable message, rather than the same
+    failure repeated for every file in the run.
     """
+    pathname = Path(model_config_pathname or MODEL_CONFIG_FILE)
+    required = (
+        "system_prompt",
+        "instruction_prompt",
+        "prompt_template",
+        "inference_model",
+    )
     try:
-        if not model_config_pathname:
-            model_config_pathname = str(Path.cwd() / MODEL_CONFIG_FILE)
-        with open(model_config_pathname, "r", encoding="utf-8") as f:
-            model_config = yaml.safe_load(f)
-        if not isinstance(model_config, dict) or "inference_model" not in model_config:
-            raise yaml.YAMLError("not a mapping with an inference_model section")
-        logging.info(f"Using model config from file: {model_config_pathname}")
-        resolve_model_path(model_config, Path(model_config_pathname).resolve().parent)
-    except (FileNotFoundError, yaml.YAMLError):
-        logging.warning(
-            f"Model config file not valid: {model_config_pathname}. "
-            f"Using default model config."
+        model_config = yaml.safe_load(pathname.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as e:
+        raise RuntimeError(f"Cannot read model config {pathname}: {e}") from e
+    if not isinstance(model_config, dict) or not all(k in model_config for k in required):
+        raise RuntimeError(
+            f"Model config {pathname} must define: {', '.join(required)}"
         )
-        model_config = copy.deepcopy(DEFAULT_MODEL_CONFIG)
+    logging.info(f"Using model config from file: {pathname}")
+    resolve_model_path(model_config, pathname.resolve().parent)
 
     model = instantiate_model(model_config["inference_model"])
     if model is None:
         raise RuntimeError(
             f"Could not instantiate the inference model described by "
-            f"{model_config_pathname}. Fix the config or drop --use_llm."
+            f"{pathname}. Fix the config or drop --use_llm."
         )
     model_config["model"] = model
     return model_config
@@ -2675,8 +2562,7 @@ def process_single_python_file(params: Dict) -> Optional[Dict]:
                 # every file the same way, one spawned process at a time.
                 return {"file": pathname, "stage": "get_model", "error": str(e)}
 
-        instruct_data = get_python_datasets(
-            pathname,
+        generator = DatasetGenerator(
             file_details,
             # Posix form so the question text reads `pkg/mod.py` on every
             # platform, matching code_filename in document_code.json.
@@ -2685,17 +2571,17 @@ def process_single_python_file(params: Dict) -> Optional[Dict]:
             params["model_config"],
             params["detailed"],
         )
-
+        instruct_data = generator.generate()
         if not instruct_data:
-            return {
-                "file": pathname,
-                "stage": "get_python_datasets",
-                "error": "no instruct data",
-            }
+            return {"file": pathname, "stage": "generate", "error": "no instruct data"}
 
         save_python_data(
             file_details, instruct_data, params["relative_path"], params["output_dir"]
         )
+        if generator.llm_error:
+            # The structural outputs are saved, but the file is not done: it
+            # goes in the report and gets no --skip_regen sidecar.
+            return {"file": pathname, "stage": "llm", "error": generator.llm_error}
         return None  # success
     except Exception as e:
         return {"file": pathname, "stage": "process", "error": str(e)}
@@ -2771,7 +2657,7 @@ def render_diagrams(output_dir: str, fmt: str = "svg") -> None:
     logging.info(f"Rendered {stats['ok']} diagrams ({stats['failed']} failed) to {fmt}")
 
 
-def prune_orphaned_outputs(output_dir: str, start: Path, relative_root: str) -> int:
+def prune_orphaned_outputs(output_dir: str, start: Path) -> int:
     """Delete per-file outputs whose source no longer exists under `start`.
 
     The composite datasets are rebuilt from every *.instruct.json in the output
@@ -2781,7 +2667,7 @@ def prune_orphaned_outputs(output_dir: str, start: Path, relative_root: str) -> 
     directory. Returns the number of files removed.
     """
     subtree = Path(output_dir) / start.name
-    root = Path(relative_root)
+    root = start.parent
     removed = 0
     for instruct in sorted(subtree.rglob("*.instruct.json")):
         relative = instruct.relative_to(output_dir)
@@ -2853,8 +2739,25 @@ def py2dataset(
     model_config = (
         get_model(model_config_pathname) if use_llm and single_process else None
     )
+    start_path = Path(start or ".").resolve()
+    if not start_path.is_dir():
+        raise RuntimeError(f"--start is not a directory: {start_path}")
     resolved_output_dir = get_output_dir(output_dir)
     questions = get_questions(questions_pathname)
+
+    # Everything a file's outputs depend on besides its own source. Hashed
+    # into the --skip_regen sidecar, so changing any of it regenerates.
+    model_config_file = Path(model_config_pathname or MODEL_CONFIG_FILE)
+    settings = json.dumps(
+        [
+            questions,
+            use_llm,
+            use_llm and detailed,
+            model_config_file.read_text(encoding="utf-8")
+            if use_llm and model_config_file.is_file()
+            else "",
+        ]
+    )
 
     params = {
         "output_dir": resolved_output_dir,
@@ -2866,46 +2769,37 @@ def py2dataset(
     }
 
     failures: List[Dict] = []
-    # Resolved once: these are constants for the whole walk.
-    resolved_start = Path(get_start_dir(start))
-    relative_root = str(resolved_start.parent)
-    start_path = Path(start)
+    relative_root = start_path.parent
     processed = 0
 
     for python_pathname in sorted(start_path.rglob("*.py")):
-        # Exclusions apply only *below* the start directory. Testing the whole
-        # path made an explicit target exclude itself - pointing --start at
-        # something inside site-packages produced no output at all.
-        try:
-            walked_parts = python_pathname.relative_to(start_path).parts
-        except ValueError:
-            walked_parts = python_pathname.parts
+        # Exclusions apply only below the start directory, so an explicit
+        # --start inside site-packages does not exclude itself. rglob matches
+        # directories too, and repos do contain ones named like `QuantEcon.py`.
         if (
-            any(d in walked_parts for d in EXCLUDE_DIRS)
-            or python_pathname.name == "__init__.py"
-            # rglob matches directories too, and repos really do contain
-            # directories named like `QuantEcon.py`.
+            any(d in python_pathname.relative_to(start_path).parts for d in EXCLUDE_DIRS)
             or not python_pathname.is_file()
+        ):
+            continue
+        # An __init__.py is worth a dataset entry only when it holds real code.
+        if python_pathname.name == "__init__.py" and not re.search(
+            r"^\s*(async\s+def|def|class)\s",
+            python_pathname.read_text(encoding="utf-8", errors="ignore"),
+            re.MULTILINE,
         ):
             continue
 
         params["python_pathname"] = str(python_pathname)
-        # os.path.relpath, not Path.relative_to: the latter raises when the
-        # target is not under the root, rather than walking up with "..".
-        params["relative_path"] = Path(os.path.relpath(python_pathname, relative_root))
+        params["relative_path"] = python_pathname.relative_to(relative_root)
         instruct_pathname = Path(resolved_output_dir) / params[
             "relative_path"
         ].with_suffix(".py.instruct.json")
         hash_pathname = Path(str(instruct_pathname) + ".sha1")
+        current_hash = file_hash(python_pathname, settings)
 
-        # --- skip_regen: hash-based ---
         if skip_regen and instruct_pathname.exists() and hash_pathname.exists():
-            try:
-                stored_hash = hash_pathname.read_text(encoding="utf-8").strip()
-                if stored_hash == file_hash(python_pathname):
-                    continue
-            except Exception:
-                pass  # If hash read fails, regenerate
+            if hash_pathname.read_text(encoding="utf-8").strip() == current_hash:
+                continue
 
         # --- process (own process per file, or inline) ---
         if model_config is None and use_llm:
@@ -2920,16 +2814,12 @@ def py2dataset(
             failures.append(failure)
         processed += 1
 
-        # --- hash sidecar for skip_regen: only a successful run earns one ---
-        # Writing it whenever an instruct file existed let a failed run stamp a
-        # stale output as current, so the next --skip_regen skipped the file.
-        try:
-            if failure is None and instruct_pathname.exists():
-                hash_pathname.write_text(file_hash(python_pathname), encoding="utf-8")
-            elif failure and hash_pathname.exists():
-                hash_pathname.unlink()
-        except Exception:
-            pass
+        # Only a successful run earns a sidecar; a failed one loses any old one,
+        # so the next --skip_regen retries the file.
+        if failure is None and instruct_pathname.exists():
+            hash_pathname.write_text(current_hash, encoding="utf-8")
+        elif failure:
+            hash_pathname.unlink(missing_ok=True)
 
     logging.info(f"Processed {processed} files ({len(failures)} failed)")
 
@@ -2938,10 +2828,10 @@ def py2dataset(
     if failures:
         write_file({"failures": failures, "total": len(failures)}, report_path)
         logging.warning(f"{len(failures)} files failed. See {report_path} for details.")
-    elif report_path.exists():
-        report_path.unlink()  # or a previous run's failures read as this run's
+    else:
+        report_path.unlink(missing_ok=True)
 
-    prune_orphaned_outputs(resolved_output_dir, resolved_start, relative_root)
+    prune_orphaned_outputs(resolved_output_dir, start_path)
     combined = combine_json_files(resolved_output_dir, html, questions)
     if render:
         render_diagrams(resolved_output_dir)

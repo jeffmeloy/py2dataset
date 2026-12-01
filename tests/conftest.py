@@ -90,11 +90,10 @@ class FakeLLM:
 
 def make_model_config(llm, n_ctx: int = 0, max_tokens: int = 0) -> dict:
     """A model_config dict shaped like get_model's result, around a fake model."""
-    import py2dataset
-
     config = {
-        key: py2dataset.DEFAULT_MODEL_CONFIG[key]
-        for key in ("system_prompt", "instruction_prompt", "prompt_template")
+        "system_prompt": "Document this module:\n{context}\n",
+        "instruction_prompt": "Objects:\n{code_objects}\nInstruction:\n{query}\n",
+        "prompt_template": "SYSTEM: {system_prompt} USER: {instruction_prompt} ASSISTANT:",
     }
     config["inference_model"] = {
         "model_params": {"n_ctx": n_ctx} if n_ctx else {},
