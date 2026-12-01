@@ -404,3 +404,29 @@ def test_render_puml_cli_rejects_an_unknown_flag():
     assert render_puml.parse_args(["x", "--start", "My", "Dir"])["start"] == "My Dir"
     with pytest.raises(SystemExit):
         render_puml.parse_args(["x", "--bogus"])
+
+
+def test_calls_through_an_instance_variable_are_followed(tmp_path):
+    source = tmp_path / "inst.py"
+    source.write_text(
+        "class Gen:\n"
+        "    def __init__(self):\n        self.helper = Helper()\n"
+        "    def run(self):\n        return self.helper.work()\n\n"
+        "class Helper:\n    def work(self):\n        return 1\n\n"
+        "def main():\n    g = Gen()\n    return g.run()\n\n"
+        "if __name__ == '__main__':\n    main()\n",
+        encoding="utf-8",
+    )
+    info = p.get_python_file_details(str(source))["file_info"]
+    found = {(e["source"], e["target"]) for e in info["entire_code_graph"]["edges"]}
+    assert ("main", "Gen.run") in found
+    assert ("Gen.run", "Helper.work") in found  # via self.helper, set in __init__
+    assert "<b>Helper.work</b>()" in info["plant_uml_summary"]
+
+
+def test_diagram_labels_escape_creole_markup():
+    escape = p.PlantUMLRenderer._escape
+    assert escape("d = {**a, **b}") == "d = {~**a, ~**b}"
+    assert escape("a // b // c") == "a ~// b ~// c"
+    assert escape("__init__") == "~__init~__"
+    assert escape("~flags") == "~flags"

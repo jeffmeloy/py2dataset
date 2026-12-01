@@ -12,10 +12,12 @@ one gzip-compressed JSONL per library, one record per analysed source file.
 Record schema (one JSON object per line):
     library, path, sha1, source, code, doc, dependencies, constants,
     functions: [{name, inputs, defaults, returns, calls, call_inputs,
-                 variables, decorators, annotations, docstring, code}],
+                 variables, decorators, annotations, docstring, purpose,
+                 code}],
     classes:   [{name, bases, attributes, variables, decorators, annotations,
                  docstring, code, methods: [<function record>]}],
     call_graph: {nodes, edges: [{source, target, target_inputs, target_returns}]},
+    logic_flow: [{title, flow}]   (the summary diagram's flow; 3.2+ outputs)
     summary_puml   (only when a sibling .summary.puml exists - v3 outputs)
 
 `doc` is the file_purpose answer: file_info.purpose when the details file
@@ -68,6 +70,7 @@ MEMBER_FIELDS = (
     "decorators",
     "annotations",
     "docstring",
+    "purpose",
     "code",
 )
 COUNTERS = (
@@ -137,7 +140,7 @@ def member_record(name: str, prefix: str, info: Dict) -> Dict:
         value = info.get(f"{prefix}_{field}")
         if field == "call_inputs":
             record[field] = as_dict(value)
-        elif field in ("docstring", "code"):
+        elif field in ("docstring", "purpose", "code"):
             record[field] = as_text(value)
         else:
             record[field] = as_list(value)
@@ -240,7 +243,9 @@ def reanalyze(code: str) -> Optional[Dict]:
         visitor.analyze()
         graph = module.code_graph(
             visitor.file_info["file_summary"],
-            module.CallResolver(visitor.functions, visitor.classes),
+            module.CallResolver(
+                visitor.functions, visitor.classes, visitor.assigned_calls
+            ),
         )
     except Exception:  # Python 2 syntax, or anything else the analyser rejects
         return None
@@ -307,6 +312,7 @@ def build_record(
             "nodes": list(graph.get("nodes") or []),
             "edges": list(graph.get("edges") or []),
         },
+        "logic_flow": list(file_info.get("logic_flow") or []),
     }
 
 

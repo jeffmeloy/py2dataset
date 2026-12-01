@@ -851,7 +851,14 @@ class CallResolver:
     `func`, `outer.inner`, `Class`, `Class.method`, `Class.method.helper`.
     """
 
-    def __init__(self, functions: Dict[str, Dict], classes: Dict[str, Dict]) -> None:
+    def __init__(
+        self,
+        functions: Dict[str, Dict],
+        classes: Dict[str, Dict],
+        assigned_calls: Optional[Dict[str, Dict[str, str]]] = None,
+    ) -> None:
+        # scope -> {variable: what was called to produce it}; see CodeVisitor.
+        self.assigned_calls = assigned_calls or {}
         self.functions = set(functions)
         self.classes = set(classes)
         self.methods = {
@@ -885,14 +892,31 @@ class CallResolver:
         `self.x` resolves against the caller's own class, and a bare name
         resolves innermost-first through the helpers nested in the caller and
         its enclosing functions. A bare name is never a sibling method: inside
-        `C.open`, `open(path)` is the builtin. Unresolved targets come back as
-        ("external", target).
+        `C.open`, `open(path)` is the builtin. A call through a variable that
+        was assigned an instance (`g = Gen()` ... `g.run()`) resolves to that
+        class's method. Unresolved targets come back as ("external", target).
         """
+        owner = self.owner_class(caller)
         if target.startswith("self."):
-            owner = self.owner_class(caller)
             qualified = f"{owner}.{target[len('self.') :]}"
             if owner and qualified in self.methods:
                 return "method", qualified
+        receiver, _, attribute = target.rpartition(".")
+        if receiver:
+            # Where the receiver may have been assigned: the caller and its
+            # enclosing functions, its class (for self.x), then the module.
+            scopes = [owner, ""]
+            scope = caller
+            while scope:
+                scopes.insert(-2, scope)
+                scope = scope.rpartition(".")[0]
+            for scope in scopes:
+                made_by = self.assigned_calls.get(scope, {}).get(receiver)
+                if made_by and made_by != target:
+                    kind, name = self.resolve(caller, made_by)
+                    if kind == "class" and f"{name}.{attribute}" in self.methods:
+                        return "method", f"{name}.{attribute}"
+                    break
         scope = caller
         while scope:
             candidate = f"{scope}.{target}"
@@ -1436,16 +1460,16 @@ class PlantUMLRenderer:
     def _escape(text: str) -> str:
         """Flatten a code fragment into a safe one-line PlantUML label.
 
-        `__text__` is Creole for underline, so Python dunders render as an
-        underlined stub with the underscores eaten: `__init__` becomes a
-        underlined "init", and `__name__` vanishes from the diagram entirely.
-        Prefixing each `__` with the Creole escape `~` keeps them literal.
-        `**` and `//` need no escaping - they only mark up when paired around
-        text - and `~` is special only before a markup character, so a bitwise
-        `~flags` survives untouched.
+        Creole markup pairs would otherwise restyle code and eat characters:
+        `__init__` underlines "init", `{**a, **b}` bolds "a, ", `a // b // c`
+        italicises "b", and `"--x" "--y"` strikes text through. Prefixing each
+        marker with the Creole escape `~` keeps it literal. `~` is special
+        only before a markup character, so a bitwise `~flags` is untouched.
         """
         text = " ".join(str(text).split()).replace('"', "'")
-        return text.replace("__", "~__")
+        for marker in ("__", "**", "//", "--"):
+            text = text.replace(marker, f"~{marker}")
+        return text
 
     def _label(self, text: str) -> str:
         """Escape and hard-wrap; PlantUML renders a literal \\n as a line break."""
@@ -1746,13 +1770,19 @@ def detailed_sections(
 #         callee's own flow when it is expanded here, else []
 #   if / loop / try / match   as in the control-flow IR, bodies pruned
 
-# How many calls deep the flow follows before it stops expanding. Each
-# function is expanded once, where it is first reached within this depth.
+# How many calls deep the summary *diagram* follows before it stops expanding,
+# so the picture stays a summary. The flow kept in details.yaml and shown in
+# the HTML page, where it can be collapsed, is followed all the way down.
+# Either way a function is expanded once, where it is first reached.
 FLOW_DEPTH = 4
 
 
-def build_logic_flow(structure: List[dict], resolver: CallResolver) -> List[dict]:
+def build_logic_flow(
+    structure: List[dict], resolver: CallResolver, max_depth: Optional[int] = None
+) -> List[dict]:
     """Build the logic flow of a file as a list of {title, flow} sections.
+
+    `max_depth` limits how many calls deep it follows; None means no limit.
 
     A script has one section, its entry point (the module-level code). A file
     with no module-level calls - most library modules - gets one section per
@@ -1786,7 +1816,8 @@ def build_logic_flow(structure: List[dict], resolver: CallResolver) -> List[dict
             # Instantiating a class runs its __init__.
             owner = f"{name}.__init__" if kind == "class" else name
             body: List[dict] = []
-            if owner in definitions and owner not in expanded and depth < FLOW_DEPTH:
+            within_depth = max_depth is None or depth < max_depth
+            if owner in definitions and owner not in expanded and within_depth:
                 expanded.add(owner)
                 body = prune(definitions[owner]["body"], owner, depth + 1)
             nodes.append(
@@ -1893,13 +1924,14 @@ def get_code_graph(
             entire_code_graph, build_control_flow(file_ast.body)
         )
         logic_flow = build_logic_flow(structure, resolver)
+        summary_flow = build_logic_flow(structure, resolver, FLOW_DEPTH)
         plant_uml = PlantUMLRenderer(resolver, f"{title} (detailed)").render_document(
             detailed_sections(structure)
         )
         plant_uml_summary = PlantUMLRenderer(
             resolver, f"{title} (summary)"
         ).render_document(
-            [(section["title"], section["flow"], "module") for section in logic_flow]
+            [(section["title"], section["flow"], "module") for section in summary_flow]
         )
     except Exception as e:
         # A diagram failure must not cost the caller its code graph.
@@ -1959,6 +1991,28 @@ class CodeVisitor(ast.NodeVisitor):
         self.file_info: Dict[str, Union[str, list]] = {}
         self.scope = Scope()
         self.constants: List[str] = []
+        # scope -> {variable: callee}, for every `variable = callee(...)`.
+        # Lets CallResolver follow `g = Gen()` ... `g.run()` to Gen.run. A
+        # `self.x = ...` is filed under the class, so all its methods see it.
+        self.assigned_calls: Dict[str, Dict[str, str]] = {}
+
+    def _record_assigned_calls(
+        self, scope: str, owner: str, nodes: List[ast.AST]
+    ) -> None:
+        """Note each `name = callee(...)` and `self.x = callee(...)` in `nodes`."""
+        for node in nodes:
+            if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+                continue
+            if not isinstance(node.value, ast.Call):
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, (ast.Name, ast.Attribute)):
+                    text = _unparse(target)
+                    key = owner if owner and text.startswith("self.") else scope
+                    self.assigned_calls.setdefault(key, {})[text] = _unparse(
+                        node.value.func
+                    )
 
     def _visit_inside(self, node: ast.AST, scope: "Scope") -> None:
         """Visit the children of `node` with `scope` in effect."""
@@ -1971,6 +2025,7 @@ class CodeVisitor(ast.NodeVisitor):
         owner = self.scope.owner
         qualname = self.scope.qualify(node.name)
         details = self.extract_details(node, "method" if owner else "function")
+        self._record_assigned_calls(qualname, owner, own_nodes(node))
         if owner:
             self.classes[owner][f"{METHOD_KEY}{node.name}"] = details
         else:
@@ -2115,6 +2170,7 @@ class CodeVisitor(ast.NodeVisitor):
     def analyze(self) -> None:
         """Traverse the AST and populate file_info."""
         self.visit(self.tree)
+        self._record_assigned_calls("", "", own_nodes(self.tree))
         node_walk = list(ast.walk(self.tree))
 
         file_dependencies = {
@@ -2210,7 +2266,7 @@ def get_python_file_details(file_path: str) -> Optional[Dict[str, Union[Dict, st
         get_code_graph(
             file_summary,
             file_ast,
-            CallResolver(visitor.functions, visitor.classes),
+            CallResolver(visitor.functions, visitor.classes, visitor.assigned_calls),
             title=Path(file_path).name,
         )
     )
@@ -2493,7 +2549,7 @@ def process_file_in_subprocess(params: Dict) -> Optional[Dict]:
     return failure
 
 
-def render_diagrams(output_dir: str, fmt: str = "png") -> None:
+def render_diagrams(output_dir: str, fmt: str = "auto") -> None:
     """Render every .puml under `output_dir` by delegating to render_puml.py.
 
     Imported lazily and failure is non-fatal: dataset generation must never
@@ -2520,7 +2576,7 @@ def render_diagrams(output_dir: str, fmt: str = "png") -> None:
     if not files:
         return
     stats = render_puml.render(files, java, jar, fmt, 65536)
-    logging.info(f"Rendered {stats['ok']} diagrams ({stats['failed']} failed) to {fmt}")
+    logging.info(f"Rendered {stats['ok']} diagrams ({stats['failed']} failed)")
 
 
 def prune_orphaned_outputs(output_dir: str, start: Path) -> int:
@@ -2588,7 +2644,8 @@ def py2dataset(
             (slower, bounded memory). Default: False.
         detailed: Per-code-object LLM analysis. Default: False.
         html: Also write HTML outputs. Default: False.
-        render: Also render .puml diagrams to .png (needs Java). Default: False.
+        render: Also render the summary diagrams to .png and the detailed
+            diagrams to .svg (needs Java). Default: False.
         skip_regen: Skip files whose source and settings are unchanged.
             Default: False.
         instruct: Write <name>.py.instruct.json per file and the combined
@@ -2795,7 +2852,8 @@ CLI_OPTIONS = (
     (
         "render",
         False,
-        "Also render every .puml to .png via render_puml.py (needs Java and "
+        "Also render summary diagrams to .png and detailed diagrams to .svg "
+        "via render_puml.py (needs Java and "
         "plantuml.jar; skipped with a warning if either is missing).",
     ),
     ("I", False, "Interactive mode: prompt for each value."),
