@@ -34,7 +34,9 @@ while (More .py files under --start?) is (yes)
         :get_response_from_llm()
         shrink the context until the prompt fits the budget;
         if (detailed) then (yes)
-          :get_detailed_response(): one completion per code object;
+          :get_detailed_response(): one completion per recorded fact
+          (inputs, calls, variables, returns of each object),
+          with the AST values for that fact in the prompt;
         else (no)
         endif
       else (no)

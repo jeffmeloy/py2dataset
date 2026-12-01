@@ -659,60 +659,39 @@ class DatasetGenerator:
 
         logging.info(f"***Overall Response: {response}")
         if self.detailed:
-            self.get_detailed_response(context, response)
+            # With no source context left, the collected facts stand in for it.
+            self.get_detailed_response(context or str(self.code_qa_list), response)
         self.format_response(documentation=response)
         info["purpose"] = response
         return response
 
-    def _group_code_qa(self) -> Dict[str, List[Tuple[str, str, object]]]:
-        """Bucket code_qa_list entries by the code object each describes.
-
-        code_qa_list holds one entry per (object x question type) - "Inputs to
-        `f`", "Calls made in `f`", "Returns from `f`" and so on. Grouping them
-        lets a single completion describe the whole object.
-        """
-        groups: Dict[str, List[Tuple[str, str, object]]] = {}
-        for item in self.code_qa_list:
-            key = list(item.keys())[0]
-            value = list(item.values())[0]
-            if "`" in key:
-                code_object, aspect = key.split("`")[1], key.split()[0]
-            else:
-                code_object, aspect = key, ""
-            groups.setdefault(code_object, []).append((key, aspect, value))
-        return groups
-
     def get_detailed_response(self, context: str, response: str) -> None:
-        """Document each code object with one completion per object.
+        """Ask the model about each fact the analysis recorded, one at a time.
 
-        One call per object rather than per question type: describing `f` used
-        to take a separate round trip for its inputs, its calls, its variables
-        and its returns - 397 calls for 116 objects in this module - each
-        re-sending the same context to describe one slice of one function.
-        Grouping is ~3.4x fewer calls and gives the model the whole object.
+        One completion per code_qa_list entry - "Inputs to `f`", "Calls made
+        in `f`", "Returns from `f`" and so on. Each prompt carries the source
+        and the file's documentation as context, and the AST-derived values
+        for that one fact as its code objects, so the model is asked a narrow
+        question about names it has been handed rather than a broad one about
+        a whole function.
         """
         summary_context = f"{context}\nCode Summary:\n{response}"
         definitions = definitions_of(self.file_details)
-        for code_object, entries in self._group_code_qa().items():
+        for item in self.code_qa_list:
             try:
-                facts = "; ".join(
-                    f"{aspect or key}: {value}" for key, aspect, value in entries
-                )
+                key = list(item.keys())[0]  # e.g. "Inputs to `f`"
+                value = list(item.values())[0][0]  # the AST answer, as text
                 query = (
-                    f"Describe the Purpose and Significance of `{code_object}` and "
-                    f"explain what it does in the code."
+                    f"Describe the Purpose and Significance of these {key}: "
+                    f"[{value}] and Explain what each of these {key} does in the code."
                 )
-                prompt = self._build_prompt(
-                    context=summary_context, query=query, code_objects=facts
-                )
-                # Drop the shared summary before giving up on the object.
+                prompt = self._build_prompt(summary_context, query, code_objects=value)
+                # Drop the shared context before giving up on the item.
                 if not self._fits_context(prompt)[0]:
-                    prompt = self._build_prompt(
-                        context="", query=query, code_objects=facts
-                    )
+                    prompt = self._build_prompt("", query, code_objects=value)
                     if not self._fits_context(prompt)[0]:
                         logging.warning(
-                            f"Skipping detailed response for {code_object}: "
+                            f"Skipping detailed response for {key}: "
                             f"prompt exceeds the context budget"
                         )
                         continue
@@ -720,25 +699,29 @@ class DatasetGenerator:
                 item_response = self._clean_llm_response(self._generate(prompt))
                 logging.info(f"\n***Itemized Response: {query}\n{item_response}")
 
-                # Annotate every instruct row belonging to this object.
-                keys = tuple(key for key, _, _ in entries)
+                # Annotate the instruct rows that state this fact.
                 for instruct_item in self.instruct_list:
-                    if instruct_item["instruction"].startswith(keys):
+                    if instruct_item["instruction"].startswith(key):
                         instruct_item["output"] += f"\n\nPurpose:\n{item_response}"
 
-                # Record the purpose against the object itself.
-                if code_object not in self.code_qa_dict:
-                    self.code_qa_dict[code_object] = {}
-                elif not isinstance(self.code_qa_dict[code_object], dict):
-                    self.code_qa_dict[code_object] = {
-                        "Value": self.code_qa_dict[code_object]
+                # Record the purpose beside the fact in code_details: under
+                # object -> aspect for "Inputs to `f`", under the key itself
+                # for file-level facts such as "Dependencies".
+                purpose = item_response.strip()
+                if "`" in key:
+                    code_object, aspect = key.split("`")[1], key.split()[0]
+                    facts = self.code_qa_dict.setdefault(code_object, {})
+                    facts[aspect] = {"Value": facts.get(aspect, ""), "Purpose": purpose}
+                    # ...and on the definition's entry in details.yaml, so a
+                    # dataset can be built from that file alone.
+                    if code_object in definitions:
+                        kind, info = definitions[code_object]
+                        info.setdefault(f"{kind}_purpose", {})[aspect] = purpose
+                else:
+                    self.code_qa_dict[key] = {
+                        "Value": self.code_qa_dict.get(key, ""),
+                        "Purpose": purpose,
                     }
-                self.code_qa_dict[code_object]["Purpose"] = item_response.strip()
-                # ...and on its entry in details.yaml, so a dataset can be
-                # built from that file alone.
-                if code_object in definitions:
-                    kind, info = definitions[code_object]
-                    info[f"{kind}_purpose"] = item_response.strip()
             except Exception as error:
                 logging.error(f"Failed to generate detailed response: {error}")
 

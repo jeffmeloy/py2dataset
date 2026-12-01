@@ -133,7 +133,7 @@ Composite datasets, combined across all files:
 | `report.json` | Files that failed and at which stage, including files the model could not document (written when any did, removed again by a clean run) |
 | `*.html` | HTML views of the JSON datasets (requires `--html`) |
 
-`<name>.py.details.yaml` is the complete record of a file: its source, every function, class and method with its code and facts, the call graph, and the model-written documentation. With `--detailed`, each function, class and method also carries its own `*_purpose` text. Any other dataset can be built from these files, which is why only `sharegpt.json` is written by default.
+`<name>.py.details.yaml` is the complete record of a file: its source, every function, class and method with its code and facts, the call graph, and the model-written documentation. With `--detailed`, the model is asked about each recorded fact separately - the inputs, calls, variables and returns of every function and method, and so on - with the AST values for that one fact placed in the prompt. Each definition then carries a `*_purpose` mapping from fact to the model's answer. Any other dataset can be built from these files, which is why only `sharegpt.json` is written by default.
 
 `document_code.json` and `sharegpt.json` pair the model's `file_purpose` answer with the file's source, so both are empty without `--use_llm`.
 

@@ -317,7 +317,11 @@ def test_json_datasets_follow_their_flags(
     assert pair["code"].startswith("```python\n") and "def merge(" in pair["code"]
     # --detailed stores each object's purpose on its own entry in details.yaml.
     details = yaml.safe_load((out / "proj" / "mod.py.details.yaml").read_text("utf-8"))
-    assert details["functions"]["merge"]["function_purpose"] == "Docs for the module."
+    # One answer per recorded fact about merge: its inputs, calls, variables, returns.
+    assert details["functions"]["merge"]["function_purpose"] == {
+        aspect: "Docs for the module."
+        for aspect in ("Inputs", "Calls", "Variables", "Returns")
+    }
     assert details["classes"]["C"]["class_method_open"]["method_purpose"]
 
 

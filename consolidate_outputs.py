@@ -140,7 +140,9 @@ def member_record(name: str, prefix: str, info: Dict) -> Dict:
         value = info.get(f"{prefix}_{field}")
         if field == "call_inputs":
             record[field] = as_dict(value)
-        elif field in ("docstring", "purpose", "code"):
+        elif field == "purpose":  # {aspect: model-written text} from --detailed
+            record[field] = value if isinstance(value, dict) else {}
+        elif field in ("docstring", "code"):
             record[field] = as_text(value)
         else:
             record[field] = as_list(value)

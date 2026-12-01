@@ -42,4 +42,9 @@ inference_model:
   # Passed to each completion call, not the constructor.
   generation_params:
     max_tokens: 4096      # llama.cpp defaults this to 16 - must be explicit
-    temperature: 0.2
+    # Sampling as the pre-3.0 ctransformers backend ran it by default.
+    # llama.cpp's own default repeat_penalty is 1.0 (off).
+    temperature: 0.8
+    top_k: 40
+    top_p: 0.95
+    repeat_penalty: 1.1

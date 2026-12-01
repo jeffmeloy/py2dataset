@@ -574,7 +574,10 @@ function showPanel() {
   const details = node.details;
   panel.append(html("h2", node.id), html("span", node.kind, "badge"));
   if (calls.get(node.id).some(edge => edge.target === node.id)) panel.append(" ", html("span", "recursive", "badge"));
-  if (details.purpose) panel.append(html("h3", "Purpose (model-written)"), html("p", details.purpose, "purpose"));
+  // --detailed asks the model about each recorded fact separately.
+  for (const [aspect, text] of Object.entries(details.purpose || {})) {
+    panel.append(html("h3", `${aspect}: purpose (model-written)`), html("p", text, "purpose"));
+  }
   if (details.docstring) panel.append(html("h3", "Docstring"), html("p", details.docstring, "doc"));
   for (const [key, title] of FIELDS) addField(title, details[key]);
   panel.append(linkList("Calls", calls.get(node.id), edge => edge.target));
