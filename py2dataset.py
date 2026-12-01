@@ -352,7 +352,8 @@ def write_call_graph_html(file_details: Dict, title: str, output_file: Path) -> 
     definition to see its callers, callees, signature, docstring and source.
     A second view shows the file's logic flow as a collapsible outline, and a
     third browses everything details.yaml records: the AST facts for each
-    definition and, when a model was used, its documentation.
+    definition and, when a model was used, its documentation. A fourth
+    shows the rendered activity diagrams when they sit beside the page.
     Everything is inline - no network access, no dependencies.
     """
     graph = file_details["file_info"]["entire_code_graph"]
@@ -398,6 +399,12 @@ def write_call_graph_html(file_details: Dict, title: str, output_file: Path) -> 
             "nodes": nodes,
             "edges": edges,
             "flow": file_info.get("logic_flow", []),
+            # The rendered activity diagrams, which sit next to this page
+            # once render_puml.py (or --render) has run.
+            "diagrams": {
+                "summary": f"{title}.summary.png",
+                "detailed": f"{title}.detailed.svg",
+            },
             "file": {
                 "purpose": file_info.get("purpose", ""),
                 "dependencies": file_info.get("file_dependencies", []),
@@ -1492,7 +1499,9 @@ class PlantUMLRenderer:
         text = self._escape(text)
         if len(text) <= PUML_MAX_LABEL:
             return text
-        return "\\n".join(textwrap.wrap(text, PUML_MAX_LABEL) or [text])
+        # A wrapped line that starts with * or # would become a Creole list item.
+        lines = textwrap.wrap(text, PUML_MAX_LABEL) or [text]
+        return "\\n".join(f"~{line}" if line[0] in "*#" else line for line in lines)
 
     def _short(self, text: str) -> str:
         """Escape and truncate - for partition titles and switch/case labels."""

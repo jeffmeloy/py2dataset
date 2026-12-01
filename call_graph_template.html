@@ -75,7 +75,10 @@ aside li button { font: inherit; padding: 1px 7px; margin-right: 4px; }
 .tabs button + button { border-left: 0; }
 .tabs button:last-child { border-radius: 0 6px 6px 0; }
 .tabs button[aria-pressed=true] { background: var(--fg); color: var(--bg); border-color: var(--fg); }
-body:not(.graph) .graph-only, body:not(.flow) .flow-only, body:not(.details) .details-only { display: none; }
+body:not(.graph) .graph-only, body:not(.flow) .flow-only, body:not(.details) .details-only,
+body:not(.diagram) .diagram-only { display: none; }
+#diagram { flex: 1; min-width: 0; overflow: auto; padding: 14px 20px; }
+#diagram img { display: block; max-width: none; background: #fff; }
 body.details aside { width: auto; max-width: none; flex: 1; }
 #outline { width: 340px; max-width: 45%; overflow: auto; padding: 10px 16px; font: 12px/1.5 ui-monospace, Consolas, monospace; }
 #outline h2 { font: 600 11px system-ui, sans-serif; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 14px 0 4px; }
@@ -121,12 +124,19 @@ aside .purpose { white-space: pre-wrap; border-left: 3px solid var(--callers); p
     <button id="tab-graph" type="button" aria-pressed="true">Call graph</button>
     <button id="tab-flow" type="button" aria-pressed="false">Logic flow</button>
     <button id="tab-details" type="button" aria-pressed="false">Details</button>
+    <button id="tab-diagram" type="button" aria-pressed="false">Diagram</button>
   </div>
   <label class="graph-only"><input id="external" type="checkbox"> External calls</label>
   <label class="graph-only"><input id="isolate" type="checkbox"> Only the selection and its neighbours</label>
   <button id="fit" class="graph-only" type="button">Fit to window</button>
   <button id="expand" class="flow-only" type="button">Expand all</button>
   <button id="collapse" class="flow-only" type="button">Collapse all</button>
+  <div class="tabs diagram-only">
+    <button id="diagram-detailed" type="button" aria-pressed="true">Detailed</button>
+    <button id="diagram-summary" type="button" aria-pressed="false">Summary</button>
+  </div>
+  <button id="zoom-out" class="diagram-only" type="button" aria-label="Zoom out">&minus;</button>
+  <button id="zoom-in" class="diagram-only" type="button" aria-label="Zoom in">+</button>
   <div class="legend">
     <span><i style="background:var(--function)"></i>function</span>
     <span><i style="background:var(--method)"></i>method</span>
@@ -137,6 +147,7 @@ aside .purpose { white-space: pre-wrap; border-left: 3px solid var(--callers); p
 <main>
   <div id="flow" class="flow-only"></div>
   <nav id="outline" class="details-only" aria-label="Definitions"></nav>
+  <div id="diagram" class="diagram-only"></div>
   <svg id="graph" class="graph-only" role="img" aria-label="Call graph">
     <defs>
       <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -151,7 +162,8 @@ aside .purpose { white-space: pre-wrap; border-left: 3px solid var(--callers); p
 // Written by py2dataset: {nodes: [{id, kind, depth, details: {...as in details.yaml}}],
 //                         edges: [{source, target, args}],
 //                         flow: [{title, flow: [call | if | loop | try | match]}],
-//                         file: {purpose, dependencies, constants}}
+//                         file: {purpose, dependencies, constants},
+//                         diagrams: {summary, detailed}}   file names beside this page
 const DATA = /*DATA*/null;
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -386,12 +398,42 @@ function markFlow() {
   }
 }
 
+const VIEWS = ["graph", "flow", "details", "diagram"];
+
 function setView(view) {
-  for (const name of ["graph", "flow", "details"]) {
+  for (const name of VIEWS) {
     document.body.classList.toggle(name, name === view);
     document.getElementById(`tab-${name}`).setAttribute("aria-pressed", name === view);
   }
   if (view === "graph") fit(0.75);
+  if (view === "diagram") drawDiagram();
+}
+
+// --- diagram: the rendered PlantUML activity diagrams, loaded from beside the page ---
+const diagramView = document.getElementById("diagram");
+const diagram = { which: "detailed", zoom: 1 };
+
+function drawDiagram() {
+  const file = DATA.diagrams[diagram.which];
+  for (const which of ["detailed", "summary"]) {
+    document.getElementById(`diagram-${which}`).setAttribute("aria-pressed", which === diagram.which);
+  }
+  const image = document.createElement("img");
+  image.alt = `${diagram.which} activity diagram`;
+  image.addEventListener("load", () => { image.style.width = `${image.naturalWidth * diagram.zoom}px`; });
+  image.addEventListener("error", () => {
+    diagramView.replaceChildren(
+      html("p", `${file} is not next to this page.`),
+      html("p", "Render the diagrams with: python render_puml.py --start <output folder>", "muted"));
+  });
+  image.src = encodeURIComponent(file);
+  diagramView.replaceChildren(image);
+}
+
+function zoomDiagram(factor) {
+  diagram.zoom = Math.min(4, Math.max(0.1, diagram.zoom * factor));
+  const image = diagramView.querySelector("img");
+  if (image && image.naturalWidth) image.style.width = `${image.naturalWidth * diagram.zoom}px`;
 }
 
 // --- details: every definition the file makes, to browse without the graph ---
@@ -479,7 +521,9 @@ function showFile() {
     html("p", "Logic flow: starts where execution starts, keeps the branches and loops that lead "
       + "to a call into this file, and follows each call into its function.", "muted"),
     html("p", "Details: every function, class and method with what the analysis recorded about "
-      + "it. Click a definition in any view to see it here.", "muted"));
+      + "it. Click a definition in any view to see it here.", "muted"),
+    html("p", "Diagram: the rendered activity diagrams - detailed draws every statement, summary "
+      + "is the logic flow.", "muted"));
 }
 
 function showPanel() {
@@ -499,9 +543,14 @@ function showPanel() {
 
 // --- controls ---
 document.getElementById("search").addEventListener("input", event => { state.query = event.target.value.trim(); draw(); markFlow(); markOutline(); });
-for (const name of ["graph", "flow", "details"]) {
+for (const name of VIEWS) {
   document.getElementById(`tab-${name}`).addEventListener("click", () => setView(name));
 }
+for (const which of ["detailed", "summary"]) {
+  document.getElementById(`diagram-${which}`).addEventListener("click", () => { diagram.which = which; drawDiagram(); });
+}
+document.getElementById("zoom-in").addEventListener("click", () => zoomDiagram(1.25));
+document.getElementById("zoom-out").addEventListener("click", () => zoomDiagram(0.8));
 for (const [id, open] of [["expand", true], ["collapse", false]]) {
   document.getElementById(id).addEventListener("click", () => {
     flowView.querySelectorAll("details").forEach(details => { details.open = open; });
