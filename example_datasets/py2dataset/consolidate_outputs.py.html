@@ -47,12 +47,16 @@ main { flex: 1; display: flex; min-height: 0; }
 svg { flex: 1; min-width: 0; cursor: grab; touch-action: none; }
 svg.dragging { cursor: grabbing; }
 aside {
-  width: 380px; max-width: 45%; overflow: auto; padding: 14px 16px;
-  border-left: 1px solid var(--line); background: var(--panel);
+  width: var(--panel-width, 380px); max-width: 85%; flex: none; overflow: auto; padding: 14px 16px;
+  background: var(--panel);
 }
+/* Drag to resize the panel beside it; double-click to restore the default. */
+#splitter { flex: none; width: 5px; cursor: col-resize; border-left: 1px solid var(--line); background: var(--panel); touch-action: none; }
+#splitter:hover, #splitter.dragging { background: var(--callers); }
 @media (max-width: 760px) {
   main { flex-direction: column; }
-  aside { width: auto; max-width: none; height: 45%; border-left: 0; border-top: 1px solid var(--line); }
+  aside { width: auto; max-width: none; height: 45%; border-top: 1px solid var(--line); }
+  #splitter { display: none; }
   .legend { margin-left: 0; }
 }
 aside h2 { font: 600 14px ui-monospace, Consolas, monospace; margin: 0 0 6px; overflow-wrap: anywhere; }
@@ -84,12 +88,28 @@ body:not(.diagram) .diagram-only { display: none; }
 #diagram { flex: 1; min-width: 0; overflow: auto; padding: 14px 20px; }
 #diagram img { display: block; max-width: none; background: #fff; }
 body.details aside { width: auto; max-width: none; flex: 1; }
-#outline { width: 340px; max-width: 45%; overflow: auto; padding: 10px 16px; font: 12px/1.5 ui-monospace, Consolas, monospace; }
+#outline { width: var(--outline-width, 340px); max-width: 85%; flex: none; overflow: auto; padding: 10px 16px; font: 12px/1.5 ui-monospace, Consolas, monospace; }
 #outline h2 { font: 600 11px system-ui, sans-serif; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 14px 0 4px; }
 #outline .callbtn { display: block; margin: 2px 0; text-align: left; }
 #outline .methods { margin-left: 14px; }
 #outline .callbtn.hidden { display: none; }
-aside .purpose { white-space: pre-wrap; border-left: 3px solid var(--callers); padding-left: 10px; }
+aside .purpose { border-left: 3px solid var(--callers); padding-left: 10px; }
+.markdown h3, .markdown h4, .markdown h5, .markdown h6 {
+  text-transform: none; letter-spacing: 0; color: var(--fg); font-weight: 600; margin: 14px 0 4px;
+}
+.markdown h3 { font-size: 16px; } .markdown h4 { font-size: 14px; }
+.markdown h5, .markdown h6 { font-size: 13px; }
+.markdown p { margin: 6px 0; }
+.markdown ul, .markdown ol { margin: 4px 0; padding-left: 22px; }
+.markdown ul { list-style: disc; } .markdown ol { list-style: decimal; }
+.markdown li { font: inherit; margin: 3px 0; }
+.markdown code { font: 12px ui-monospace, Consolas, monospace; background: var(--external); border-radius: 3px; padding: 0 3px; }
+.markdown pre { margin: 6px 0; }
+.markdown pre code { background: none; padding: 0; }
+.markdown hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
+.markdown table { border-collapse: collapse; margin: 6px 0; display: block; overflow-x: auto; }
+.markdown th, .markdown td { border: 1px solid var(--line); padding: 3px 8px; text-align: left; vertical-align: top; }
+.markdown th { background: var(--bg); }
 #flow { flex: 1; min-width: 0; overflow: auto; padding: 14px 20px; font: 12px/1.5 ui-monospace, Consolas, monospace; }
 #flow h2 { font: 600 13px system-ui, sans-serif; margin: 12px 0 6px; }
 #flow .block { margin-left: 7px; padding-left: 14px; border-left: 2px solid var(--line); }
@@ -163,6 +183,7 @@ aside .purpose { white-space: pre-wrap; border-left: 3px solid var(--callers); p
     </defs>
     <g id="view"><g id="edges"></g><g id="nodes"></g></g>
   </svg>
+  <div id="splitter" role="separator" aria-orientation="vertical" title="Drag to resize"></div>
   <aside id="panel"></aside>
 </main>
 <script>
@@ -551,10 +572,106 @@ function addField(title, value, className) {
   if (values.length) panel.append(html("h3", title), html("p", values.join(", "), className));
 }
 
+// --- markdown: the model writes its answers in Markdown ---
+// A small renderer for what it actually uses: headings, nested lists, tables,
+// fenced code, rules, and bold / italic / code spans. It builds DOM nodes and
+// never parses the text as HTML, so nothing the model wrote can run as markup.
+const INLINE = /(`+)(.+?)\1|\*\*(.+?)\*\*|(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])/g;
+
+function inlineMarkdown(parent, text) {
+  let last = 0;
+  for (const match of text.matchAll(INLINE)) {
+    parent.append(text.slice(last, match.index));
+    if (match[2] !== undefined) {
+      parent.append(html("code", match[2]));
+    } else {
+      const node = html(match[3] !== undefined ? "strong" : "em");
+      inlineMarkdown(node, match[3] ?? match[4]);
+      parent.append(node);
+    }
+    last = match.index + match[0].length;
+  }
+  parent.append(text.slice(last));
+}
+
+const TABLE_RULE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+const tableCells = line => line.trim().replace(/^\||\|$/g, "").split("|").map(cell => cell.trim());
+
+function markdown(text) {
+  const root = html("div", undefined, "purpose markdown");
+  const lines = text.replace(/\r/g, "").split("\n");
+  const lists = [];   // the open lists, outermost first: {indent, node, item}
+  let block = null;   // the paragraph or list item that a following line continues
+  const close = () => { lists.length = 0; block = null; };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    let match;
+    if ((match = line.match(/^\s*(```|~~~)/))) {
+      const code = [];
+      for (i++; i < lines.length && !lines[i].trim().startsWith(match[1]); i++) code.push(lines[i]);
+      close();
+      const pre = html("pre");
+      pre.append(html("code", code.join("\n")));
+      root.append(pre);
+    } else if (!line.trim()) {
+      block = null;  // ends the paragraph; a list carries on past blank lines
+    } else if ((match = line.match(/^\s*(#{1,6})\s+(.*?)\s*#*$/))) {
+      close();
+      // Start at h3: the panel's own title is the h2.
+      const heading = html(`h${Math.min(6, match[1].length + 2)}`);
+      inlineMarkdown(heading, match[2]);
+      root.append(heading);
+    } else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+      close();
+      root.append(html("hr"));
+    } else if (line.includes("|") && TABLE_RULE.test(lines[i + 1] || "") && (lines[i + 1] || "").includes("-")) {
+      close();
+      const table = html("table");
+      const addRow = (cells, tag) => {
+        const row = html("tr");
+        for (const cell of cells) { const node = html(tag); inlineMarkdown(node, cell); row.append(node); }
+        table.append(row);
+      };
+      addRow(tableCells(line), "th");
+      for (i += 2; i < lines.length && lines[i].includes("|") && lines[i].trim(); i++) addRow(tableCells(lines[i]), "td");
+      i--;
+      root.append(table);
+    } else if ((match = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/))) {
+      const indent = match[1].length, tag = /\d/.test(match[2]) ? "ol" : "ul";
+      while (lists.length && lists.at(-1).indent > indent) lists.pop();
+      // A different kind of list at the same indent starts a new list.
+      if (lists.length && lists.at(-1).indent === indent && lists.at(-1).node.localName !== tag) lists.pop();
+      if (!lists.length || lists.at(-1).indent < indent) {
+        const node = html(tag);
+        if (tag === "ol") node.start = parseInt(match[2], 10);
+        const outer = lists.at(-1);
+        (outer && outer.item ? outer.item : root).append(node);
+        lists.push({ indent, node, item: null });
+      }
+      const list = lists.at(-1);
+      list.item = block = html("li");
+      inlineMarkdown(block, match[3]);
+      list.node.append(block);
+    } else if (block) {
+      block.append(html("br"));  // the model's line breaks are meant
+      inlineMarkdown(block, line.trim());
+    } else {
+      const indent = line.match(/^\s*/)[0].length;
+      // An indented paragraph belongs to the list item it sits under.
+      while (lists.length && lists.at(-1).indent >= indent) lists.pop();
+      block = html("p");
+      inlineMarkdown(block, line.trim());
+      (lists.length ? lists.at(-1).item : root).append(block);
+    }
+  }
+  return root;
+}
+
 // Model-written text is long, so it stays collapsed until its heading is clicked.
 function purposeSection(title, text) {
   const section = html("details", undefined, "purpose-section");
-  section.append(html("summary", title), html("p", text, "purpose"));
+  section.append(html("summary", title), markdown(text));
   return section;
 }
 
@@ -613,6 +730,25 @@ document.getElementById("isolate").addEventListener("change", event => { state.i
 document.getElementById("fit").addEventListener("click", () => fit());
 
 let drag = null;
+// --- splitter: drag to set the panel width ---
+// In the Details view the panel fills the page, so the drag sizes the outline
+// on the left instead; elsewhere it sizes the panel on the right.
+const splitter = document.getElementById("splitter");
+splitter.addEventListener("pointerdown", event => {
+  splitter.setPointerCapture(event.pointerId);
+  splitter.classList.add("dragging");
+});
+splitter.addEventListener("pointermove", event => {
+  if (!splitter.classList.contains("dragging")) return;
+  const style = document.documentElement.style;
+  if (document.body.classList.contains("details")) style.setProperty("--outline-width", `${Math.max(120, event.clientX)}px`);
+  else style.setProperty("--panel-width", `${Math.max(160, window.innerWidth - event.clientX)}px`);
+});
+splitter.addEventListener("pointerup", () => splitter.classList.remove("dragging"));
+splitter.addEventListener("dblclick", () => {
+  document.documentElement.style.removeProperty(document.body.classList.contains("details") ? "--outline-width" : "--panel-width");
+});
+
 svg.addEventListener("pointerdown", event => {
   drag = { x: event.clientX, y: event.clientY, moved: false };
 });
