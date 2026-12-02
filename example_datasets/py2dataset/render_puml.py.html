@@ -58,6 +58,10 @@ aside {
 aside h2 { font: 600 14px ui-monospace, Consolas, monospace; margin: 0 0 6px; overflow-wrap: anywhere; }
 aside h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 16px 0 4px; }
 aside p { margin: 4px 0; overflow-wrap: anywhere; }
+aside .purpose-section > summary {
+  font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted);
+  margin: 16px 0 4px; cursor: pointer;
+}
 aside .doc { white-space: pre-wrap; }
 aside pre {
   margin: 0; padding: 10px; overflow: auto; background: var(--bg);
@@ -547,13 +551,20 @@ function addField(title, value, className) {
   if (values.length) panel.append(html("h3", title), html("p", values.join(", "), className));
 }
 
+// Model-written text is long, so it stays collapsed until its heading is clicked.
+function purposeSection(title, text) {
+  const section = html("details", undefined, "purpose-section");
+  section.append(html("summary", title), html("p", text, "purpose"));
+  return section;
+}
+
 function showFile() {
   const count = kind => DATA.nodes.filter(n => n.kind === kind).length;
   panel.append(
     html("h2", document.title.replace(" call graph", "")),
     html("p", `${count("function")} functions, ${count("method")} methods, ${count("class")} classes, `
       + `${count("external")} external calls, ${DATA.edges.length} call edges.`));
-  if (DATA.file.purpose) panel.append(html("h3", "Documentation (model-written)"), html("p", DATA.file.purpose, "purpose"));
+  if (DATA.file.purpose) panel.append(purposeSection("Documentation (model-written)", DATA.file.purpose));
   addField("Dependencies", DATA.file.dependencies);
   addField("Constants", DATA.file.constants);
   panel.append(
@@ -576,7 +587,7 @@ function showPanel() {
   if (calls.get(node.id).some(edge => edge.target === node.id)) panel.append(" ", html("span", "recursive", "badge"));
   // --detailed asks the model about each recorded fact separately.
   for (const [aspect, text] of Object.entries(details.purpose || {})) {
-    panel.append(html("h3", `${aspect}: purpose (model-written)`), html("p", text, "purpose"));
+    panel.append(purposeSection(`${aspect}: purpose (model-written)`, text));
   }
   if (details.docstring) panel.append(html("h3", "Docstring"), html("p", details.docstring, "doc"));
   for (const [key, title] of FIELDS) addField(title, details[key]);
