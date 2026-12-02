@@ -24,7 +24,7 @@ dist/
 models/*.gguf
 
 # Generated output: the default --output_dir, cloned repos, and library corpora
-/dataset/
+/datasets/
 /py2dataset/
 /algs/
 /githubrepos/

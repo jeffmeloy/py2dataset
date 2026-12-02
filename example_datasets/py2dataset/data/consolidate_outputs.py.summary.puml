@@ -57,7 +57,8 @@ partition #FFE8CC "Entry point" {
                                     while (for field in MEMBER_FIELDS) is (each)
                                         if (field == 'call_inputs') then (yes)
                                             :<b>as_dict</b>(value); <<#DBE4FF>>
-                                        elseif (field in ('docstring', 'purpose', 'code')) then (yes)
+                                        elseif (field == 'purpose') then (yes)
+                                        elseif (field in ('docstring', 'code')) then (yes)
                                             :<b>as_text</b>(value); <<#DBE4FF>>
                                         else (no)
                                             :<b>as_list</b>(value); <<#DBE4FF>>

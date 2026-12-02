@@ -166,7 +166,7 @@ aside .purpose { white-space: pre-wrap; border-left: 3px solid var(--callers); p
 //                         edges: [{source, target, args}],
 //                         flow: [{title, flow: [call | if | loop | try | match]}],
 //                         file: {purpose, dependencies, constants},
-//                         diagrams: {summary, detailed}}   file names beside this page
+//                         diagrams: {summary, detailed}}   paths relative to this page
 const DATA = /*DATA*/null;
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -450,7 +450,7 @@ function setView(view) {
   if (view === "diagram") drawDiagram();
 }
 
-// --- diagram: the rendered PlantUML activity diagrams, loaded from beside the page ---
+// --- diagram: the rendered PlantUML activity diagrams, loaded from the data folder ---
 const diagramView = document.getElementById("diagram");
 const diagram = { which: "detailed", zoom: 1 };
 
@@ -464,10 +464,10 @@ function drawDiagram() {
   image.addEventListener("load", () => { image.style.width = `${image.naturalWidth * diagram.zoom}px`; });
   image.addEventListener("error", () => {
     diagramView.replaceChildren(
-      html("p", `${file} is not next to this page.`),
+      html("p", `${file} was not found.`),
       html("p", "Render the diagrams with: python render_puml.py --start <output folder>", "muted"));
   });
-  image.src = encodeURIComponent(file);
+  image.src = file.split("/").map(encodeURIComponent).join("/");
   diagramView.replaceChildren(image);
 }
 

@@ -44,12 +44,12 @@ while (More .py files under --start?) is (yes)
       :append {instruction, input, output} to the instruct rows;
     endwhile (done)
 
-    :save_python_data()
+    :save_python_data() into <repo>/data/
     - <name>.py.details.yaml (the complete record)
     - <name>.py.code_details.yaml
     - <name>.py.summary.puml and <name>.py.detailed.puml
-    - <name>.py.entire_code_graph.html (write_call_graph_html)
-    - <name>.py.instruct.json, if instruct;
+    - <name>.py.instruct.json, if instruct
+    and <repo>/<name>.py.html (write_call_graph_html);
 
     if (failed, or the model produced no documentation) then (yes)
       :record the failure for report.json;
@@ -61,7 +61,7 @@ endwhile (done)
 
 :prune_orphaned_outputs(): drop outputs whose source is gone;
 
-:combine_outputs()
+:combine_outputs() into composite/
 - sharegpt.json: system/human/gpt conversations, unless sharegpt=false
 - document_code.json: document/code pairs, if document_code
   (both built from the details files; need use_llm)

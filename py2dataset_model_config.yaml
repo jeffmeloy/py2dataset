@@ -9,7 +9,7 @@ instruction_prompt: "Analyze Context considering these objects:\n'{code_objects}
 # prompt and instruction prompt are sent as system and user messages. This is
 # the right choice for current models, whose templates are too involved to
 # retype here.
-# prompt_template: "chat"
+prompt_template: "chat"
 
 # chatML
 # prompt_template: "<|im_start|>system\n{system_prompt}<|im_end|>\n<|im_start|>user\n{instruction_prompt}<|im_end|>\n<|im_start|>assistant\n"
@@ -18,7 +18,7 @@ instruction_prompt: "Analyze Context considering these objects:\n'{code_objects}
 # prompt_template: "{system_prompt} ### Instruction:{instruction_prompt} ### Response:"
 
 # System / User / Assistant
-prompt_template: "SYSTEM: {system_prompt} USER: {instruction_prompt} ASSISTANT:"
+# prompt_template: "SYSTEM: {system_prompt} USER: {instruction_prompt} ASSISTANT:"
 
 # system / instruction / documentation
 # prompt_template: "SYSTEM:\n{system_prompt}\n\nINSTRUCTION:\n{instruction_prompt}\n\nDOCUMENTATION:\n"
@@ -37,20 +37,25 @@ inference_model:
   # key here is silently ignored rather than rejected - check spellings.
   model_params:
     # MODEL PATH - relative paths resolve against THIS file's directory
-    model_path: "models/WestLake-7B-v2.Q8_0.gguf"
+    # Qwen3.5-4B: https://huggingface.co/unsloth/Qwen3.5-4B-GGUF
+    # Needs a llama-cpp-python recent enough to know the qwen35 architecture
+    # (0.3.38 works; 0.3.4 does not).
+    model_path: "models/Qwen3.5-4B-Q8_0.gguf"
     ## MODEL CONFIGURATION PARAMETERS - adjust for compute resources
     n_ctx: 40000          # context window; the prompt gate uses 70% of this
     n_threads: 16
-    n_batch: 512
+    n_batch: 2048
     n_gpu_layers: -1      # -1 offloads every layer; 0 is CPU-only
+    flash_attn: true
     verbose: false
 
   # Passed to each completion call, not the constructor.
   generation_params:
     max_tokens: 4096      # llama.cpp defaults this to 16 - must be explicit
-    # Sampling as the pre-3.0 ctransformers backend ran it by default.
-    # llama.cpp's own default repeat_penalty is 1.0 (off).
-    temperature: 0.8
-    top_k: 40
-    top_p: 0.95
-    repeat_penalty: 1.1
+    # Sampling the Qwen3.5 model card recommends for non-thinking use.
+    temperature: 0.7
+    top_p: 0.8
+    top_k: 20
+    min_p: 0.0
+    presence_penalty: 1.5
+    repeat_penalty: 1.0

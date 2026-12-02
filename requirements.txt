@@ -7,7 +7,11 @@ GitPython>=3.1           # only used for --start <github url>
 # Inference backend - required ONLY for --use_llm.
 # PyPI ships a CPU-only wheel. For GPU offload (n_gpu_layers) install a CUDA
 # build from the prebuilt index instead, matching your CUDA runtime:
-#   pip install llama-cpp-python==0.3.4 --index-url https://abetlen.github.io/llama-cpp-python/whl/cu124 --extra-index-url https://pypi.org/simple
+#   pip install llama-cpp-python --index-url https://abetlen.github.io/llama-cpp-python/whl/cu124 --extra-index-url https://pypi.org/simple
+# The model in py2dataset_model_config.yaml (Qwen3.5-4B) needs a recent
+# release: 0.3.38 loads it, 0.3.4 does not. If the index has no recent
+# wheel for your CUDA version, build from source:
+#   CMAKE_ARGS="-DGGML_CUDA=on" pip install llama-cpp-python --no-binary llama-cpp-python
 # Verify with:
 #   python -c "import llama_cpp.llama_cpp as c; print(c.llama_supports_gpu_offload())"
 llama-cpp-python>=0.3.0
@@ -16,4 +20,4 @@ llama-cpp-python>=0.3.0
 # See render_puml.py --help.
 #
 # Tested with: networkx 3.2.1, PyYAML 6.0.1, GitPython 3.1.42,
-#              llama-cpp-python 0.3.4 (cu124), Python 3.11.9
+#              llama-cpp-python 0.3.38 (CUDA build), Python 3.11.9

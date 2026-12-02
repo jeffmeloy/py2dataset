@@ -2577,18 +2577,28 @@ partition #FFF3BF "class DatasetGenerator" {
         :<b>def</b> DatasetGenerator._build_prompt; <<#D3F9D8>>
         note right
           <b>args</b>: self, context, query, code_objects
-          <b>returns</b>: template.format(context=context, query=query, code_objects=self.code_qa_respo...
+          <b>returns</b>: [{'role': 'system', 'content': system_prompt.format(~**values)}, {'role': 'us...
         end note
-        :template = self.model_config['prompt_template'].format(system_prompt=self.model_\nconfig['system_prompt'],\ninstruction_prompt=self.model_config['instruction_prompt']);
-        :<b>return</b> template.format(context=context, query=query, code_objects=self.code_qa_response\nif code_objects is None else code_objects); <<#B2F2BB>>
+        :values = {'context': context, 'query': query, 'code_objects':\nself.code_qa_response if code_objects is None else code_objects};
+        :system_prompt = self.model_config['system_prompt'];
+        :instruction_prompt = self.model_config['instruction_prompt'];
+        :template = self.model_config['prompt_template'];
+        if (template == 'chat') then (yes)
+            :<b>return</b> [{'role': 'system', 'content': system_prompt.format(~**values)}, {'role':\n'user', 'content': instruction_prompt.format(~**values)}]; <<#B2F2BB>>
+        endif
+        :<b>return</b> template.format(system_prompt=system_prompt,\ninstruction_prompt=instruction_prompt).format(~**values); <<#B2F2BB>>
     }
-    partition #D3F9D8 "method DatasetGenerator._generate(self, prompt: str)" {
+    partition #D3F9D8 "method DatasetGenerator._generate(self, prompt: Union[str, List[dict]])" {
         :<b>def</b> DatasetGenerator._generate; <<#D3F9D8>>
         note right
           <b>args</b>: self, prompt
-          <b>returns</b>: response, response['choices'][0]['text'], str(response)
+          <b>returns</b>: response['choices'][0]['message']['content'] or '', response, response['choic...
         end note
         :params = self.model_config['inference_model'].get('generation_params', {});
+        if (isinstance(prompt, list)) then (yes)
+            :response = self.llm.create_chat_completion(messages=prompt, ~**params);
+            :<b>return</b> response['choices'][0]['message']['content'] or ''; <<#B2F2BB>>
+        endif
         :response = self.llm(prompt, ~**params);
         if (isinstance(response, str)) then (yes)
             :<b>return</b> response; <<#B2F2BB>>
@@ -2600,12 +2610,18 @@ partition #FFF3BF "class DatasetGenerator" {
             :<b>return</b> str(response); <<#B2F2BB>>
         endswitch
     }
-    partition #D3F9D8 "method DatasetGenerator._token_count(self, prompt: str)" {
+    partition #D3F9D8 "method DatasetGenerator._token_count(self, prompt: Union[str, List[dict]])" {
         :<b>def</b> DatasetGenerator._token_count; <<#D3F9D8>>
         note right
           <b>args</b>: self, prompt
-          <b>returns</b>: len(self.llm.tokenize(prompt.encode('utf-8'))), len(self.llm.tokenize(prompt))
+          <b>returns</b>: self._token_count(text) + 8 * len(prompt), len(self.llm.tokenize(prompt.encod...
         end note
+        if (isinstance(prompt, list)) then (yes)
+            :text = '\n'.join((message['content'] for message in prompt));
+            -[#6741D9,dashed]-> invokes;
+            :<b>DatasetGenerator._token_count</b>(text); <<#E5DBFF>>
+            :<b>return</b> self._token_count(text) + 8 * len(prompt); <<#B2F2BB>>
+        endif
         switch (try)
         case (try body)
             :<b>return</b> len(self.llm.tokenize(prompt.encode('utf-8'))); <<#B2F2BB>>
@@ -2619,6 +2635,7 @@ partition #FFF3BF "class DatasetGenerator" {
           <b>args</b>: self, raw
           <b>returns</b>: re.sub('\\n\\s*\\n', '\n\n', raw).replace('<|im_end|>', '').replace('</|im_en...
         end note
+        :raw = re.sub('<think>.*?</think>\\s*', '', raw, flags=re.DOTALL);
         :<b>return</b> re.sub('\\n\\s*\\n', '\n\n', raw).replace('<|im_end|>',\n'').replace('</|im_end|>', ''); <<#B2F2BB>>
     }
     partition #D3F9D8 "method DatasetGenerator._prompt_budget(self)" {
@@ -2693,34 +2710,15 @@ partition #FFF3BF "class DatasetGenerator" {
         endif
         :logging.info(f'~***Overall Response: {response}');
         if (self.detailed) then (yes)
-            :self.get_detailed_response(context, response);
+            :self.get_detailed_response(context or str(self.code_qa_list), response);
             -[#6741D9,dashed]-> invokes;
-            :<b>DatasetGenerator.get_detailed_response</b>(context, response); <<#E5DBFF>>
+            :<b>DatasetGenerator.get_detailed_response</b>(context or str(self.code_qa_list), response); <<#E5DBFF>>
         endif
         :self.format_response(documentation=response);
         -[#6741D9,dashed]-> invokes;
         :<b>DatasetGenerator.format_response</b>(); <<#E5DBFF>>
         :info['purpose'] = response;
         :<b>return</b> response; <<#B2F2BB>>
-    }
-    partition #D3F9D8 "method DatasetGenerator._group_code_qa(self)" {
-        :<b>def</b> DatasetGenerator._group_code_qa; <<#D3F9D8>>
-        note right
-          <b>args</b>: self
-          <b>returns</b>: groups
-        end note
-        :groups: Dict[str, List[Tuple[str, str, object]]] = {};
-        while (for item in self.code_qa_list) is (each)
-            :key = list(item.keys())[0];
-            :value = list(item.values())[0];
-            if ('`' in key) then (yes)
-                :code_object, aspect = (key.split('`')[1], key.split()[0]);
-            else (no)
-                :code_object, aspect = (key, '');
-            endif
-            :groups.setdefault(code_object, []).append((key, aspect, value));
-        endwhile (done)
-        :<b>return</b> groups; <<#B2F2BB>>
     }
     partition #D3F9D8 "method DatasetGenerator.get_detailed_response(self, context: str, response: str)" {
         :<b>def</b> DatasetGenerator.get_detailed_response; <<#D3F9D8>>
@@ -2731,26 +2729,25 @@ partition #FFF3BF "class DatasetGenerator" {
         :definitions = definitions_of(self.file_details);
         -[#1971C2]-> calls;
         :<b>definitions_of</b>(self.file_details); <<#DBE4FF>>
-        -[#6741D9,dashed]-> invokes;
-        :<b>DatasetGenerator._group_code_qa</b>(); <<#E5DBFF>>
-        while (for (code_object, entries) in self._group_code_qa().items()) is (each)
+        while (for item in self.code_qa_list) is (each)
             switch (try)
             case (try body)
-                :facts = '; '.join((f'{aspect or key}: {value}' for key, aspect, value in\nentries));
-                :query = f'Describe the Purpose and Significance of `{code_object}` and explain\nwhat it does in the code.';
-                :prompt = self._build_prompt(context=summary_context, query=query,\ncode_objects=facts);
+                :key = list(item.keys())[0];
+                :value = list(item.values())[0][0];
+                :query = f'Describe the Purpose and Significance of these {key}: [{value}] and\nExplain what each of these {key} does in the code.';
+                :prompt = self._build_prompt(summary_context, query, code_objects=value);
                 -[#6741D9,dashed]-> invokes;
-                :<b>DatasetGenerator._build_prompt</b>(); <<#E5DBFF>>
+                :<b>DatasetGenerator._build_prompt</b>(summary_context, query); <<#E5DBFF>>
                 -[#6741D9,dashed]-> invokes;
                 :<b>DatasetGenerator._fits_context</b>(prompt); <<#E5DBFF>>
                 if (not self._fits_context(prompt)[0]) then (yes)
-                    :prompt = self._build_prompt(context='', query=query, code_objects=facts);
+                    :prompt = self._build_prompt('', query, code_objects=value);
                     -[#6741D9,dashed]-> invokes;
-                    :<b>DatasetGenerator._build_prompt</b>(); <<#E5DBFF>>
+                    :<b>DatasetGenerator._build_prompt</b>('', query); <<#E5DBFF>>
                     -[#6741D9,dashed]-> invokes;
                     :<b>DatasetGenerator._fits_context</b>(prompt); <<#E5DBFF>>
                     if (not self._fits_context(prompt)[0]) then (yes)
-                        :logging.warning(f'Skipping detailed response for {code_object}: prompt exceeds\nthe context budget');
+                        :logging.warning(f'Skipping detailed response for {key}: prompt exceeds the\ncontext budget');
                         :continue;
                     endif
                 endif
@@ -2760,21 +2757,22 @@ partition #FFF3BF "class DatasetGenerator" {
                 -[#6741D9,dashed]-> invokes;
                 :<b>DatasetGenerator._generate</b>(prompt); <<#E5DBFF>>
                 :logging.info(f'\n~***Itemized Response: {query}\n{item_response}');
-                :keys = tuple((key for key, _, _ in entries));
                 while (for instruct_item in self.instruct_list) is (each)
-                    if (instruct_item['instruction'].startswith(keys)) then (yes)
+                    if (instruct_item['instruction'].startswith(key)) then (yes)
                         :instruct_item['output'] += f'\n\nPurpose:\n{item_response}';
                     endif
                 endwhile (done)
-                if (code_object not in self.code_qa_dict) then (yes)
-                    :self.code_qa_dict[code_object] = {};
-                elseif (not isinstance(self.code_qa_dict[code_object], dict)) then (yes)
-                    :self.code_qa_dict[code_object] = {'Value': self.code_qa_dict[code_object]};
-                endif
-                :self.code_qa_dict[code_object]['Purpose'] = item_response.strip();
-                if (code_object in definitions) then (yes)
-                    :kind, info = definitions[code_object];
-                    :info[f'{kind}_purpose'] = item_response.strip();
+                :purpose = item_response.strip();
+                if ('`' in key) then (yes)
+                    :code_object, aspect = (key.split('`')[1], key.split()[0]);
+                    :facts = self.code_qa_dict.setdefault(code_object, {});
+                    :facts[aspect] = {'Value': facts.get(aspect, ''), 'Purpose': purpose};
+                    if (code_object in definitions) then (yes)
+                        :kind, info = definitions[code_object];
+                        :info.setdefault(f'{kind}_purpose', {})[aspect] = purpose;
+                    endif
+                else (no)
+                    :self.code_qa_dict[key] = {'Value': self.code_qa_dict.get(key, ''), 'Purpose':\npurpose};
                 endif
             case (except Exception as error)
                 :logging.error(f'Failed to generate detailed response: {error}');

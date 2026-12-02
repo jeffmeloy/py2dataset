@@ -430,7 +430,9 @@ partition #D0EBFF "function member_record(name: str, prefix: str, info: Dict)" {
             :record[field] = as_dict(value);
             -[#1971C2]-> calls;
             :<b>as_dict</b>(value); <<#DBE4FF>>
-        elseif (field in ('docstring', 'purpose', 'code')) then (yes)
+        elseif (field == 'purpose') then (yes)
+            :record[field] = value if isinstance(value, dict) else {};
+        elseif (field in ('docstring', 'code')) then (yes)
             :record[field] = as_text(value);
             -[#1971C2]-> calls;
             :<b>as_text</b>(value); <<#DBE4FF>>

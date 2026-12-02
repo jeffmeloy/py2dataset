@@ -321,9 +321,9 @@ def build_record(
 def consolidate_library(
     root: str, library: str, output_dir: str, purpose_prefix: str
 ) -> Dict:
-    """Write <library>.jsonl.gz from every *.details.yaml under root/library."""
+    """Write <library>.jsonl.gz from every *.details.yaml in root/library/data."""
     started = time.time()
-    lib_dir = Path(root) / library
+    lib_dir = Path(root) / library / "data"
     out_path = Path(output_dir) / f"{library}.jsonl.gz"
     stats: Dict[str, Any] = {"library": library, "output": out_path.name}
     stats.update({key: 0 for key in COUNTERS})
@@ -390,7 +390,7 @@ def consolidate_library(
 CLI_OPTIONS = (
     (
         "root",
-        "./dataset/",
+        "./datasets/",
         "Output tree to consolidate; each top-level directory is one library.",
     ),
     ("output_dir", "./consolidated/", "Where <library>.jsonl.gz and manifest.json go."),
@@ -463,7 +463,10 @@ def main() -> None:
     if not root.is_dir():
         logging.error(f"Not a directory: {root}")
         sys.exit(1)
-    libraries = sorted(d.name for d in root.iterdir() if d.is_dir())
+    # Every top-level directory but composite/ (the combined datasets).
+    libraries = sorted(
+        d.name for d in root.iterdir() if d.is_dir() and d.name != "composite"
+    )
     if params["libs"]:
         wanted = [name.strip() for name in params["libs"].split(",") if name.strip()]
         missing = [name for name in wanted if name not in libraries]

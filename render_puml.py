@@ -129,7 +129,7 @@ def render(
 
 # (name, default, help). A bool default makes a flag; anything else takes a value.
 CLI_OPTIONS = (
-    ("start", "./dataset/", "Directory to scan for .puml files."),
+    ("start", "./datasets/", "Directory to scan for .puml files."),
     (
         "format",
         "auto",

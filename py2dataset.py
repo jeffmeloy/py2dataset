@@ -12,10 +12,10 @@ Usage:
 
 Requires Python 3.10+.
 
-Version: 3.2.0
+Version: 3.3.0
 """
 
-__version__ = "3.2.0"
+__version__ = "3.3.0"
 
 # ============================================================
 # Imports
@@ -49,7 +49,13 @@ import networkx as nx
 
 QUESTIONS_FILE = "py2dataset_questions.json"
 MODEL_CONFIG_FILE = "py2dataset_model_config.yaml"
-OUTPUT_DIR = "dataset"
+OUTPUT_DIR = "datasets"
+# Layout of an output directory:
+#   composite/                the combined datasets (sharegpt.json, ...)
+#   <repo>/<path>.py.html     one interactive page per source file
+#   <repo>/data/<path>.py.*   every other per-file output
+COMPOSITE_DIR = "composite"
+DATA_DIR = "data"
 
 # Directories to skip when walking for .py files
 EXCLUDE_DIRS = (
@@ -217,10 +223,13 @@ def combine_outputs(
     The last two come from the per-file .details.yaml, which holds the source
     and the model-written documentation, so they exist only for files the
     model documented. code_details.yaml (merged per-file YAMLs) is always
-    written. Returns the datasets built, keyed by name.
+    written. All of them go to <directory>/composite/. Returns the datasets
+    built, keyed by name.
     """
     logging.info(f"Combining outputs in {directory}")
     out_dir = Path(directory)
+    composite_dir = out_dir / COMPOSITE_DIR
+    composite_dir.mkdir(parents=True, exist_ok=True)
     datasets: Dict[str, List[Dict]] = {}
 
     # Sorted: rglob yields directory order, which differs between filesystems.
@@ -245,7 +254,9 @@ def combine_outputs(
                 logging.info(f"Failed reading: {details_file}. Error: {e}")
                 continue
             if file_info.get("purpose"):
-                name = details_file.relative_to(out_dir).as_posix()
+                # <repo>/data/pkg/mod.py.details.yaml -> <repo>/pkg/mod.py
+                repo, _data, *rest = details_file.relative_to(out_dir).parts
+                name = "/".join([repo, *rest])
                 pairs.append(
                     {
                         "document": file_info["purpose"],
@@ -281,7 +292,7 @@ def combine_outputs(
                 )
 
     for name, data in datasets.items():
-        write_file(data, out_dir / f"{name}.json")
+        write_file(data, composite_dir / f"{name}.json")
         logging.info(f"Wrote {len(data)} entries to {name}.json")
 
     # --- code_details.yaml (concatenated) ---
@@ -291,13 +302,13 @@ def combine_outputs(
             code_details_chunks.append(yaml_file.read_text(encoding="utf-8"))
         except Exception as e:
             logging.info(f"Failed reading: {yaml_file}. Error: {e}")
-    (out_dir / "code_details.yaml").write_text(
+    (composite_dir / "code_details.yaml").write_text(
         "\n".join(code_details_chunks), encoding="utf-8"
     )
 
     if html:
         logging.info("Converting JSON files to HTML")
-        convert_json_to_html(directory)
+        convert_json_to_html(str(composite_dir))
 
     return datasets
 
@@ -344,7 +355,9 @@ def definitions_of(file_details: Dict) -> Dict[str, Tuple[str, Dict]]:
     return definitions
 
 
-def write_call_graph_html(file_details: Dict, title: str, output_file: Path) -> None:
+def write_call_graph_html(
+    file_details: Dict, title: str, output_file: Path, diagram_dir: str = ""
+) -> None:
     """Write the call graph as one self-contained, interactive HTML page.
 
     The page lays nodes out by call depth and lets the reader search, hide
@@ -353,7 +366,8 @@ def write_call_graph_html(file_details: Dict, title: str, output_file: Path) -> 
     A second view shows the file's logic flow as a collapsible outline, and a
     third browses everything details.yaml records: the AST facts for each
     definition and, when a model was used, its documentation. A fourth
-    shows the rendered activity diagrams when they sit beside the page.
+    shows the rendered activity diagrams, which it loads from `diagram_dir`
+    (a path relative to the page) once they have been rendered.
     Everything is inline - no network access, no dependencies.
     """
     graph = file_details["file_info"]["entire_code_graph"]
@@ -399,11 +413,11 @@ def write_call_graph_html(file_details: Dict, title: str, output_file: Path) -> 
             "nodes": nodes,
             "edges": edges,
             "flow": file_info.get("logic_flow", []),
-            # The rendered activity diagrams, which sit next to this page
-            # once render_puml.py (or --render) has run.
+            # The rendered activity diagrams, present once render_puml.py
+            # (or --render) has run.
             "diagrams": {
-                "summary": f"{title}.summary.png",
-                "detailed": f"{title}.detailed.svg",
+                "summary": f"{diagram_dir}{title}.summary.png",
+                "detailed": f"{diagram_dir}{title}.detailed.svg",
             },
             "file": {
                 "purpose": file_info.get("purpose", ""),
@@ -426,8 +440,13 @@ def save_python_data(
     instruct: bool = False,
 ) -> None:
     """Save per-file outputs: .details.yaml, .code_details.yaml, the two
-    PlantUML sources, .entire_code_graph.html, and - only when `instruct` is
-    set - .instruct.json.
+    PlantUML sources, the .html page, and - only when `instruct` is set -
+    .instruct.json.
+
+    `relative_path` starts with the repo's own directory name. The page is
+    written to <output_dir>/<repo>/<path>.py.html and everything else to
+    <output_dir>/<repo>/data/<path>.py.*, so the pages can be browsed without
+    wading through the data files.
 
     Two diagrams are written per file. .detailed.puml draws every statement,
     one definition at a time. .summary.puml is the logic flow: it starts at
@@ -439,8 +458,11 @@ def save_python_data(
     before writing .details.yaml to keep the YAML compact - the canonical
     PlantUML sources live in the standalone .puml files.
     """
-    output_subdir = Path(output_dir) / relative_path.parent
+    repo, *below_repo = relative_path.parent.parts
+    page_dir = Path(output_dir, repo, *below_repo)
+    output_subdir = Path(output_dir, repo, DATA_DIR, *below_repo)
     output_subdir.mkdir(parents=True, exist_ok=True)
+    page_dir.mkdir(parents=True, exist_ok=True)
     base_name = relative_path.name
 
     # Extract diagrams before writing details.yaml (so they don't bloat the YAML)
@@ -471,7 +493,9 @@ def save_python_data(
         write_call_graph_html(
             file_details,
             base_name,
-            output_subdir / f"{base_name}.entire_code_graph.html",
+            page_dir / f"{base_name}.html",
+            # From the page up to <repo>/, then down into data/.
+            "/".join([".."] * len(below_repo) + [DATA_DIR, *below_repo, ""]),
         )
     except Exception as e:
         logging.error(f"Error creating graph for {base_name}: {e}", exc_info=True)
@@ -2632,16 +2656,17 @@ def prune_orphaned_outputs(output_dir: str, start: Path) -> int:
     is examined, so several --start targets can still share one output
     directory. Returns the number of files removed.
     """
-    subtree = Path(output_dir) / start.name
-    root = start.parent
+    repo_dir = Path(output_dir) / start.name
+    data_dir = repo_dir / DATA_DIR
     removed = 0
-    for details in sorted(subtree.rglob("*.details.yaml")):
-        relative = details.relative_to(output_dir)
-        source = root / str(relative)[: -len(".details.yaml")]
+    for details in sorted(data_dir.rglob("*.details.yaml")):
+        relative = details.relative_to(data_dir)
+        source = start / str(relative)[: -len(".details.yaml")]
         if source.is_file():
             continue
         stem = details.name[: -len(".details.yaml")]  # e.g. "module.py"
-        for stale in details.parent.glob(f"{stem}.*"):
+        page = repo_dir / relative.parent / f"{stem}.html"
+        for stale in [page, *details.parent.glob(f"{stem}.*")]:
             if stale.is_file():
                 stale.unlink()
                 removed += 1
@@ -2678,7 +2703,7 @@ def py2dataset(
 
     Args:
         start: Starting directory or GitHub repo URL. Default: cwd.
-        output_dir: Output directory. Default: ./dataset/.
+        output_dir: Output directory. Default: ./datasets/.
         questions_pathname: Questions JSON path. Default: ./py2dataset_questions.json.
         model_config_pathname: Model config YAML path. Default: ./py2dataset_model_config.yaml.
         use_llm: Use LLM for file-purpose answers. Default: False.
@@ -2771,9 +2796,12 @@ def py2dataset(
 
         params["python_pathname"] = str(python_pathname)
         params["relative_path"] = python_pathname.relative_to(relative_root)
-        details_pathname = Path(resolved_output_dir) / params[
-            "relative_path"
-        ].with_suffix(".py.details.yaml")
+        details_pathname = Path(
+            resolved_output_dir,
+            start_path.name,
+            DATA_DIR,
+            python_pathname.relative_to(start_path),
+        ).with_suffix(".py.details.yaml")
         hash_pathname = Path(str(details_pathname) + ".sha1")
         current_hash = file_hash(python_pathname, settings)
 
@@ -2866,7 +2894,7 @@ def clone_github_repo(url: str) -> str:
 # (name, default, help). A bool default makes a flag; anything else takes a value.
 CLI_OPTIONS = (
     ("start", ".", "Starting directory, or a GitHub repository URL."),
-    ("output_dir", "./dataset/", "Directory to write output files."),
+    ("output_dir", "./datasets/", "Directory to write output files."),
     ("questions_pathname", f"./{QUESTIONS_FILE}", "Questions JSON file."),
     ("model_config_pathname", f"./{MODEL_CONFIG_FILE}", "Model config YAML file."),
     ("use_llm", False, "Use a language model to document each file's purpose."),

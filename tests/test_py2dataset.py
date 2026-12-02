@@ -212,18 +212,20 @@ def test_run_writes_per_file_and_combined_outputs(project, tmp_path, questions_p
         "mod.py.code_details.yaml",
         "mod.py.detailed.puml",
         "mod.py.summary.puml",
-        "mod.py.entire_code_graph.html",
     ):
-        assert (out / "proj" / name).is_file(), name
-    assert (out / "sharegpt.json").is_file() and (out / "code_details.yaml").is_file()
+        assert (out / "proj" / "data" / name).is_file(), name
+    composite = out / "composite"
+    assert (composite / "sharegpt.json").is_file()
+    assert (composite / "code_details.yaml").is_file()
     # The other JSON datasets are opt-in.
-    assert not (out / "instruct.json").exists()
-    assert not (out / "document_code.json").exists()
-    assert not (out / "proj" / "mod.py.instruct.json").exists()
+    assert not (composite / "instruct.json").exists()
+    assert not (composite / "document_code.json").exists()
+    assert not (out / "proj" / "data" / "mod.py.instruct.json").exists()
     assert not (out / "report.json").exists()
-    yaml.safe_load((out / "proj" / "mod.py.details.yaml").read_text(encoding="utf-8"))
-    page = (out / "proj" / "mod.py.entire_code_graph.html").read_text(encoding="utf-8")
+    yaml.safe_load((out / "proj" / "data" / "mod.py.details.yaml").read_text(encoding="utf-8"))
+    page = (out / "proj" / "mod.py.html").read_text(encoding="utf-8")
     data = json.loads(page.split("const DATA = ", 1)[1].split(";\n", 1)[0])
+    assert data["diagrams"]["summary"] == "data/mod.py.summary.png"
     kinds = {node["id"]: node["kind"] for node in data["nodes"]}
     assert kinds["merge"] == "function" and kinds["C.open"] == "method"
     assert kinds["C"] == "class" and kinds["open"] == "external"
@@ -233,7 +235,7 @@ def test_run_writes_per_file_and_combined_outputs(project, tmp_path, questions_p
 def test_skip_regen_skips_an_unchanged_file(project, tmp_path, questions_path):
     out = tmp_path / "out"
     run(project, out, questions_path)
-    target = out / "proj" / "mod.py.details.yaml"
+    target = out / "proj" / "data" / "mod.py.details.yaml"
     target.write_text("{}", encoding="utf-8")
     run(project, out, questions_path, skip_regen=True)
     assert target.read_text(encoding="utf-8") == "{}"  # untouched
@@ -253,7 +255,7 @@ def test_skip_regen_regenerates_when_the_questions_change(
     edited = tmp_path / "questions.json"
     edited.write_text(json.dumps(questions), encoding="utf-8")
     run(project, out, str(edited), skip_regen=True, instruct=True)
-    rows = json.loads((out / "proj" / "mod.py.instruct.json").read_text("utf-8"))
+    rows = json.loads((out / "proj" / "data" / "mod.py.instruct.json").read_text("utf-8"))
     assert any(row["instruction"].startswith("Routines in") for row in rows)
 
 
@@ -266,8 +268,8 @@ def test_llm_failure_is_reported_and_not_marked_done(
     run(project, out, questions_path, use_llm=True, single_process=True)
     report = json.loads((out / "report.json").read_text(encoding="utf-8"))
     assert report["failures"][0]["stage"] == "llm"
-    assert (out / "proj" / "mod.py.details.yaml").is_file()  # structure is kept
-    assert not (out / "proj" / "mod.py.details.yaml.sha1").exists()
+    assert (out / "proj" / "data" / "mod.py.details.yaml").is_file()  # structure is kept
+    assert not (out / "proj" / "data" / "mod.py.details.yaml.sha1").exists()
 
 
 def test_init_file_with_definitions_is_processed(project, tmp_path, questions_path):
@@ -276,18 +278,30 @@ def test_init_file_with_definitions_is_processed(project, tmp_path, questions_pa
     (project / "sub" / "__init__.py").write_text("from .x import y\n", "utf-8")
     out = tmp_path / "out"
     run(project, out, questions_path)
-    assert (out / "proj" / "__init__.py.details.yaml").is_file()
-    assert not (out / "proj" / "sub" / "__init__.py.details.yaml").exists()
+    assert (out / "proj" / "data" / "__init__.py.details.yaml").is_file()
+    assert not (out / "proj" / "data" / "sub" / "__init__.py.details.yaml").exists()
+
+
+def test_sub_package_keeps_its_path_under_the_repo_and_its_data(
+    project, tmp_path, questions_path
+):
+    (project / "pkg" / "sub").mkdir(parents=True)
+    (project / "pkg" / "sub" / "m.py").write_text("def g():\n    return 1\n", "utf-8")
+    out = tmp_path / "out"
+    run(project, out, questions_path)
+    assert (out / "proj" / "data" / "pkg" / "sub" / "m.py.details.yaml").is_file()
+    page = (out / "proj" / "pkg" / "sub" / "m.py.html").read_text(encoding="utf-8")
+    assert '"../../data/pkg/sub/m.py.summary.png"' in page
 
 
 def test_outputs_of_a_deleted_source_are_pruned(project, tmp_path, questions_path):
     (project / "gone.py").write_text("def g():\n    return 1\n", encoding="utf-8")
     out = tmp_path / "out"
     run(project, out, questions_path)
-    assert (out / "proj" / "gone.py.details.yaml").is_file()
+    assert (out / "proj" / "data" / "gone.py.details.yaml").is_file()
     (project / "gone.py").unlink()
     run(project, out, questions_path)
-    assert not list((out / "proj").glob("gone.py.*"))
+    assert not list((out / "proj").rglob("gone.py.*"))
 
 
 def test_json_datasets_follow_their_flags(
@@ -308,15 +322,15 @@ def test_json_datasets_follow_their_flags(
         sharegpt=False,
     )
     assert set(result) == {"instruct", "document_code"}
-    assert not (out / "sharegpt.json").exists()
-    assert (out / "proj" / "mod.py.instruct.json").is_file()
-    assert result["instruct"] == json.loads((out / "instruct.json").read_text("utf-8"))
+    assert not (out / "composite" / "sharegpt.json").exists()
+    assert (out / "proj" / "data" / "mod.py.instruct.json").is_file()
+    assert result["instruct"] == json.loads((out / "composite" / "instruct.json").read_text("utf-8"))
     (pair,) = result["document_code"]
     assert pair["document"] == "Docs for the module."
     assert pair["code_filename"] == "proj/mod.py"
     assert pair["code"].startswith("```python\n") and "def merge(" in pair["code"]
     # --detailed stores each object's purpose on its own entry in details.yaml.
-    details = yaml.safe_load((out / "proj" / "mod.py.details.yaml").read_text("utf-8"))
+    details = yaml.safe_load((out / "proj" / "data" / "mod.py.details.yaml").read_text("utf-8"))
     # One answer per recorded fact about merge: its inputs, calls, variables, returns.
     assert details["functions"]["merge"]["function_purpose"] == {
         aspect: "Docs for the module."
